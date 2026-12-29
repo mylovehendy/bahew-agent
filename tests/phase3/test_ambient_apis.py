@@ -180,6 +180,7 @@ def test_routines_crud_ownership_and_manual_trigger(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(routines_router, "RoutineRepository", _FakeRoutineRepo)
     monkeypatch.setattr(routines_router, "AuditLogRepository", _FakeAuditRepo)
+    monkeypatch.setattr(routines_router, "check_routine_quota", AsyncMock(return_value=None))
 
     client = TestClient(
         _build_test_app(

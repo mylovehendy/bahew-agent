@@ -196,7 +196,7 @@ final class ClientAndResilienceTests: XCTestCase {
                     return HTTPResponse(statusCode: 204, body: Data())
                 case ("GET", "/v1/sandboxes/sbx1/audit-logs"):
                     return HTTPResponse(statusCode: 200, body: Data(#"[{"id":"al1","app_id":"a1","action":"sandbox.exec","resource_type":"sandbox","resource_id":"sbx1","details":{},"created_at":"2026-12-26T00:00:00Z"}]"#.utf8))
-                case ("PUT", "/v1/user-credentials/gdrive/auth"):
+                case ("PUT", "/v1/user-credentials/gdrive/auth"), ("PUT", "/v1/user-credentials/gdrive%2Fauth"):
                     XCTAssertTrue(urlStr.contains("gdrive%2Fauth"))
                     return HTTPResponse(statusCode: 200, body: Data(#"{"credential_key":"gdrive/auth","auth_type":"oauth2","has_refresh_token":false,"expires_at":1900000000,"created_at":"2026-12-26T00:00:00Z","updated_at":"2026-12-26T00:00:00Z"}"#.utf8))
                 case ("POST", "/v1/runs/run-p/resume"):
