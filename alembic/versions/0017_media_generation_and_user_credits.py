@@ -33,8 +33,9 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint("model_key", name="uq_media_models_model_key"),
+        if_not_exists=True,
     )
-    op.create_index("ix_media_models_modality", "media_models", ["modality"])
+    op.create_index("ix_media_models_modality", "media_models", ["modality"], if_not_exists=True)
 
     op.create_table(
         "media_pricing_rules",
@@ -49,9 +50,10 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        if_not_exists=True,
     )
-    op.create_index("ix_media_pricing_rules_model_key", "media_pricing_rules", ["model_key"])
-    op.create_index("ix_media_pricing_rules_app_id", "media_pricing_rules", ["app_id"])
+    op.create_index("ix_media_pricing_rules_model_key", "media_pricing_rules", ["model_key"], if_not_exists=True)
+    op.create_index("ix_media_pricing_rules_app_id", "media_pricing_rules", ["app_id"], if_not_exists=True)
     op.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_media_pricing_global "
         "ON media_pricing_rules (model_key, billing_mode, resolution, quality) "
@@ -83,8 +85,9 @@ def upgrade() -> None:
             "upstream_model_name",
             name="uq_media_gateway_binding_model_provider_upstream",
         ),
+        if_not_exists=True,
     )
-    op.create_index("ix_media_gateway_bindings_model_key", "media_gateway_bindings", ["model_key"])
+    op.create_index("ix_media_gateway_bindings_model_key", "media_gateway_bindings", ["model_key"], if_not_exists=True)
 
     op.create_table(
         "user_credit_wallets",
@@ -96,9 +99,10 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint("app_id", "user_id", name="uq_user_credit_wallets_app_user"),
+        if_not_exists=True,
     )
-    op.create_index("ix_user_credit_wallets_app_id", "user_credit_wallets", ["app_id"])
-    op.create_index("ix_user_credit_wallets_user_id", "user_credit_wallets", ["user_id"])
+    op.create_index("ix_user_credit_wallets_app_id", "user_credit_wallets", ["app_id"], if_not_exists=True)
+    op.create_index("ix_user_credit_wallets_user_id", "user_credit_wallets", ["user_id"], if_not_exists=True)
 
     op.create_table(
         "user_credit_ledger",
@@ -117,11 +121,12 @@ def upgrade() -> None:
         sa.Column("specs_json", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        if_not_exists=True,
     )
-    op.create_index("ix_user_credit_ledger_app_id", "user_credit_ledger", ["app_id"])
-    op.create_index("ix_user_credit_ledger_wallet_id", "user_credit_ledger", ["wallet_id"])
-    op.create_index("ix_user_credit_ledger_user_id", "user_credit_ledger", ["user_id"])
-    op.create_index("idx_user_credit_ledger_app_user_created", "user_credit_ledger", ["app_id", "user_id", "created_at"])
+    op.create_index("ix_user_credit_ledger_app_id", "user_credit_ledger", ["app_id"], if_not_exists=True)
+    op.create_index("ix_user_credit_ledger_wallet_id", "user_credit_ledger", ["wallet_id"], if_not_exists=True)
+    op.create_index("ix_user_credit_ledger_user_id", "user_credit_ledger", ["user_id"], if_not_exists=True)
+    op.create_index("idx_user_credit_ledger_app_user_created", "user_credit_ledger", ["app_id", "user_id", "created_at"], if_not_exists=True)
     op.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_credit_ledger_idem "
         "ON user_credit_ledger (app_id, user_id, idempotency_key) "
@@ -162,15 +167,16 @@ def upgrade() -> None:
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        if_not_exists=True,
     )
-    op.create_index("ix_media_generation_tasks_app_id", "media_generation_tasks", ["app_id"])
-    op.create_index("ix_media_generation_tasks_user_id", "media_generation_tasks", ["user_id"])
-    op.create_index("ix_media_generation_tasks_conversation_id", "media_generation_tasks", ["conversation_id"])
-    op.create_index("ix_media_generation_tasks_run_id", "media_generation_tasks", ["run_id"])
-    op.create_index("ix_media_generation_tasks_upstream_task_id", "media_generation_tasks", ["upstream_task_id"])
-    op.create_index("ix_media_generation_tasks_status", "media_generation_tasks", ["status"])
-    op.create_index("idx_media_tasks_status_created", "media_generation_tasks", ["status", "created_at"])
-    op.create_index("idx_media_tasks_app_user_created", "media_generation_tasks", ["app_id", "user_id", "created_at"])
+    op.create_index("ix_media_generation_tasks_app_id", "media_generation_tasks", ["app_id"], if_not_exists=True)
+    op.create_index("ix_media_generation_tasks_user_id", "media_generation_tasks", ["user_id"], if_not_exists=True)
+    op.create_index("ix_media_generation_tasks_conversation_id", "media_generation_tasks", ["conversation_id"], if_not_exists=True)
+    op.create_index("ix_media_generation_tasks_run_id", "media_generation_tasks", ["run_id"], if_not_exists=True)
+    op.create_index("ix_media_generation_tasks_upstream_task_id", "media_generation_tasks", ["upstream_task_id"], if_not_exists=True)
+    op.create_index("ix_media_generation_tasks_status", "media_generation_tasks", ["status"], if_not_exists=True)
+    op.create_index("idx_media_tasks_status_created", "media_generation_tasks", ["status", "created_at"], if_not_exists=True)
+    op.create_index("idx_media_tasks_app_user_created", "media_generation_tasks", ["app_id", "user_id", "created_at"], if_not_exists=True)
 
     for stmt in build_rls_setup_sql():
         op.execute(stmt)

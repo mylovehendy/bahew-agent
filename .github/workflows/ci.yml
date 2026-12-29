@@ -103,7 +103,7 @@ jobs:
       - name: Run TypeScript SDK unit tests
         run: node --test sdk/typescript/tests/*.test.ts
       - name: Type-check TypeScript SDK
-        run: npx --yes typescript@5 tsc --noEmit -p sdk/typescript/tsconfig.json
+        run: npx --yes -p typescript@5 tsc --noEmit -p sdk/typescript/tsconfig.json
 
   python-sdk:
     runs-on: ubuntu-latest

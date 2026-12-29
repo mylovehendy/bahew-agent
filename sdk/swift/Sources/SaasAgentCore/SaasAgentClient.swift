@@ -9,6 +9,10 @@ private let pathSegmentAllowed: CharacterSet = {
     return set
 }()
 
+private func encodePathSegment(_ value: String) -> String {
+    value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? value
+}
+
 private func encodePathSegments(_ pathValue: String) -> String {
     pathValue
         .split(separator: "/", omittingEmptySubsequences: false)
@@ -661,12 +665,12 @@ public struct UserCredentialsAPI: Sendable {
     }
 
     public func upsert(credentialKey: String, request: UpsertUserCredentialRequest) async throws -> UserCredentialSummaryResponse {
-        let encoded = encodePathSegments(credentialKey)
+        let encoded = encodePathSegment(credentialKey)
         return try await http.putJSON("/v1/user-credentials/\(encoded)", body: request)
     }
 
     public func delete(credentialKey: String) async throws {
-        let encoded = encodePathSegments(credentialKey)
+        let encoded = encodePathSegment(credentialKey)
         try await http.delete("/v1/user-credentials/\(encoded)")
     }
 }
