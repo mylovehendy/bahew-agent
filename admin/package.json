@@ -15,7 +15,7 @@
     "@refinedev/antd": "^6.0.3",
     "@refinedev/core": "^5.0.12",
     "@refinedev/react-router": "^2.0.4",
-    "@tanstack/react-query": "^5.81.5",
+    "@tanstack/react-query": "^5.108.10",
     "antd": "^5.24.0",
     "dayjs": "^1.11.13",
     "react": "^19.1.0",
