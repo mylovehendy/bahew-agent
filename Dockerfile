@@ -10,7 +10,7 @@ COPY admin/ ./
 RUN npm run build
 
 # Stage 2: Production Python Runtime (non-root, deps sourced strictly from pyproject.toml)
-FROM python:3.11-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
 
