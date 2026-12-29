@@ -266,7 +266,7 @@ public final class ConversationWebSocketClient: @unchecked Sendable {
             let conn = try await connector.connect(url: url, protocols: ["ticket.\(ticketResp.ticket)"])
             lock.sync { connection = conn }
             setState(.connected)
-            let task = Task { [weak self] in
+            let task = Task<Void, Never> { [weak self] in
                 await self?.readLoop(conn)
             }
             lock.sync { readerTask = task }

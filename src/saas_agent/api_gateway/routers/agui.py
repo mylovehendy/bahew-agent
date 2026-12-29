@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 import json
 import logging
-from typing import Any
+from typing import Any, Optional
 import uuid
 
 from ag_ui.core import EventType, RunAgentInput, RunErrorEvent

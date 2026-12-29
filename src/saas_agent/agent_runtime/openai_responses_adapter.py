@@ -26,7 +26,7 @@ import copy
 import inspect
 import json
 import logging
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)

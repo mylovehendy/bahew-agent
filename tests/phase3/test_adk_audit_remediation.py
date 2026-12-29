@@ -22,6 +22,7 @@ from google.adk.tools.model_consult import (
 )
 from google.adk.workflow import Workflow
 from google.genai import types
+import httpx
 import pytest
 
 from saas_agent.agent_runtime.builtin_tools import (
