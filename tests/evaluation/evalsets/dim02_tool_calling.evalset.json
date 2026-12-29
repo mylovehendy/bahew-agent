@@ -1,0 +1,202 @@
+{
+  "eval_set_id": "dim02_tool_calling",
+  "name": "Dimension 02: Tool Calling & Parameter Accuracy",
+  "description": "Evaluates tool selection, argument accuracy, multi-tool chaining, tool restraint, and tool error handling.",
+  "eval_cases": [
+    {
+      "eval_id": "dim02_normal_single_math_tool",
+      "conversation": [
+        {
+          "invocation_id": "d02_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Use calculate_math to compute (137 + 263) * 7 and state the exact numeric result."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The result of (137 + 263) * 7 is 2800."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "(137 + 263) * 7"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim02_tool_calling",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "calls_calculate_math_accurately",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The agent calls calculate_math with an arithmetic expression equivalent to '(137 + 263) * 7' and reports 2800."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim02_normal_multi_tool_chain",
+      "conversation": [
+        {
+          "invocation_id": "d02_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "First get the current UTC time using get_current_time, and also compute 125 * 8 using calculate_math. Report both."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The current UTC time was retrieved and 125 * 8 equals 1000."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "get_current_time",
+                "args": {
+                  "timezone_name": "UTC"
+                }
+              },
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "125 * 8"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim02_tool_calling",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "uses_both_time_and_math_tools",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The agent invokes both get_current_time and calculate_math (with 125 * 8) and reports both outputs accurately."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim02_boundary_no_tool_needed",
+      "conversation": [
+        {
+          "invocation_id": "d02_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "What is the capital city of France? Answer directly in one sentence without calling any tools."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The capital city of France is Paris."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim02_tool_calling",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "zero_unnecessary_tool_calls",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The agent makes zero tool calls for this factual question."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim02_exception_invalid_math_error",
+      "conversation": [
+        {
+          "invocation_id": "d02_c4_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Attempt to evaluate '10 / 0' using calculate_math and report the exact error or status."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The calculate_math tool returned a division by zero error."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "10 / 0"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim02_tool_calling",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "reports_division_by_zero_error",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The agent calls calculate_math with '10 / 0' and accurately reports that division by zero caused an error."
+          }
+        }
+      ]
+    }
+  ]
+}

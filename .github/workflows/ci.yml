@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: saasagent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d saasagent_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      SAAS_AGENT_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/saasagent_test
+      SAAS_AGENT_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/saasagent_test
+      SAAS_AGENT_REDIS_URL: redis://127.0.0.1:6379/1
+      SAAS_AGENT_TEST_REDIS_URL: redis://127.0.0.1:6379/1
+      SAAS_AGENT_ALLOW_PRIVATE_WEBHOOK_URLS: "false"
+      SAAS_AGENT_ALLOW_PRIVATE_MCP_URLS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend and dev tools
+        run: pip install -e ".[dev]"
+      - name: Static syntax and undefined-name check (ruff)
+        run: ruff check src tests
+      - name: Verify single Alembic head and clean migration upgrade
+        run: |
+          HEADS=$(alembic heads)
+          echo "$HEADS"
+          test "$(echo "$HEADS" | wc -l)" -eq 1
+          alembic upgrade head
+      - name: Run core backend test suite
+        run: >-
+          pytest -o "pythonpath=src"
+          tests/mvp/test_decoupled_run_and_reconnect.py
+          tests/mvp/test_lifecycle_and_recovery.py
+          tests/phase3/test_p0_commercial_hardening.py
+          tests/phase3/test_p0_production_hardening_audit.py
+          tests/phase3/test_p1_production_hardening_audit.py
+          tests/phase3/test_p2_containers_ci_and_docs_consistency.py
+          tests/phase3/test_phase3_multi_instance_ops.py
+          tests/phase3/test_p0b_dual_auth_and_apps.py
+          tests/phase3/test_p1_knowledge_files_webhooks_obs.py
+          tests/phase3/test_p2_billing_quotas_dashboard_sdks.py
+          tests/phase3/test_adk_217_updates.py
+          tests/phase3/test_p0_adk_audit_fixes.py
+          tests/phase3/test_media_generation_and_credits.py
+          tests/phase3/test_platform_gateway_settings.py
+          tests/phase3/test_platform_superadmin.py
+          tests/phase3/test_developer_wallet_byok_trial_policy.py
+          tests/phase3/test_live_bidi_foundation.py
+          tests/phase3/test_live_phase2_universal.py
+          tests/phase3/test_ambient_apis.py
+          tests/phase3/test_a2ui_hardening.py
+          tests/phase3/test_oauth_consent_hardening.py
+          tests/phase3/test_safety_judge_hardening.py
+          tests/phase3/test_stage1_resilience_and_overflow.py
+          tests/phase3/test_stage2_context_budgets.py
+          tests/phase3/test_stage3_exfil_guard.py
+          tests/phase3/test_stage4_interactive_enhancements.py
+          tests/phase3/test_kb_p0_hardening.py
+          tests/phase3/test_kb_p1_performance_and_adk.py
+          tests/phase3/test_kb_p2_filters_rerank_acl_and_api.py
+          tests/phase3/test_tools_studio_and_skills_upload.py
+          tests/phase3/test_cross_session_memory_enhancements.py
+          tests/phase3/test_agent_presets.py
+          tests/phase3/test_alipay_wechat_payment_orders.py
+          tests/phase3/test_developer_pricing_byok_e2b_and_metering.py
+          tests/phase3/test_admin_ui_mount.py::test_landing_page_i18n_completeness_and_browser_detection
+          -v
+
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run TypeScript SDK unit tests
+        run: node --test sdk/typescript/tests/*.test.ts
+      - name: Type-check TypeScript SDK
+        run: npx --yes typescript@5 tsc --noEmit -p sdk/typescript/tsconfig.json
+
+  python-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python SDK and dev dependencies
+        run: pip install -e "sdk/python[dev]"
+      - name: Run Python SDK unit tests
+        run: pytest sdk/python/tests -v
+
+  swift-sdk:
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test Swift SDK (SaasAgentCore + SaasAgentApple)
+        working-directory: sdk/swift
+        run: swift test
+
+  android-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Run Android SDK core tests and build jar
+        working-directory: sdk/android
+        run: ./gradlew :saas-agent-core:test :saas-agent-core:jar --no-daemon
+
+  admin-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - name: Test and build Refine admin UI
+        working-directory: admin
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image
+        run: docker build --tag saasagent-server:ci .

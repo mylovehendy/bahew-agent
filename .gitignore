@@ -1,0 +1,32 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# Local artifact storage / scratch
+*.db
+
+# Frontend / Node
+node_modules/
+admin/dist/
+*.tsbuildinfo
+
+# SDK build artifacts & tool caches
+.kotlin/
+sdk/android/.kotlin/
+sdk/android/.gradle/
+sdk/android/*/build/
+sdk/typescript/dist/
+sdk/swift/.build/
+
+# OS / logs / backups
+.DS_Store
+*.log
+*.bak

@@ -1,0 +1,140 @@
+{
+  "eval_set_id": "dim06_dynamic_graph_workflow",
+  "name": "Dimension 06: Dynamic Graph Workflow Conditional Routing",
+  "description": "Evaluates ADK 2.0 graph_workflow router, conditional edges, DEFAULT_ROUTE fallback, transform, and tool nodes.",
+  "eval_cases": [
+    {
+      "eval_id": "dim06_normal_vip_route",
+      "conversation": [
+        {
+          "invocation_id": "d06_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "VIP customer needs urgent cluster assistance."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Welcome VIP customer! Your priority SLA is 15 minutes."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim06_dynamic_graph_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "routed_to_vip_15min_sla",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The response reflects the VIP route by including a VIP priority greeting and mentioning a 15-minute SLA."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim06_normal_math_transform_route",
+      "conversation": [
+        {
+          "invocation_id": "d06_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "MATH request: calculate 45 * 12"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The result of 45 * 12 is 540."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "45 * 12"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim06_dynamic_graph_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "routed_to_math_and_calculated_540",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The math route executed after transform and correctly reported 540."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim06_boundary_default_route",
+      "conversation": [
+        {
+          "invocation_id": "d06_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "General billing inquiry about monthly invoice."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Thank you for contacting standard support. Our standard SLA is 24 hours."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim06_dynamic_graph_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "routed_to_default_24h_sla",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The response acknowledges the standard billing inquiry and states that the standard SLA is 24 hours."
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/mylovehendy/bahew-agent/security/advisories/new
+    about: Please report security vulnerabilities privately instead of opening a public issue.
+  - name: Documentation
+    url: https://docs.bahew.com
+    about: Setup guides, architecture references, SDK integration, and API docs.
+  - name: Live Demo
+    url: https://agent.bahew.com/
+    about: Explore the live Bahew Agent landing page and hosted demo.

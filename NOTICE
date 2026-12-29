@@ -1,0 +1,36 @@
+Bahew Agent
+Copyright (C) 2026 Bahew Agent contributors
+
+Bahew Agent uses scoped licensing.
+
+- The Bahew Agent server (`src/saas_agent/`), Admin UI (`admin/`), database
+  migrations (`alembic/`), deployment tooling (`Dockerfile`,
+  `docker-compose*.yml`, `scripts/`), and project documentation are governed by
+  Part A of `LICENSE` (Bahew Agent Source Available License 1.0).
+- The four official client SDKs (`sdk/python/`, `sdk/typescript/`,
+  `sdk/android/`, and `sdk/swift/`) are licensed separately under the Apache
+  License, Version 2.0 (Part B of `LICENSE` and each SDK's own `LICENSE` file).
+
+For commercial authorization requests (commercial resale, white-labeling, paid
+deployment/customization/operation, or External Services), contact:
+hami@bahew.com
+
+Project scope
+-------------
+
+Bahew Agent is a self-hostable, multi-app AI Agent backend server (Agent BaaS)
+built on Google ADK (`google-adk`), AG-UI 1.0, A2UI, and A2A, backed by
+PostgreSQL (`pgvector`) and Redis. It provides REST, SSE (with durable run
+resumption), and WebSocket (including Live BIDI streaming) interfaces, along
+with a Refine Admin UI and four official client SDKs (Python, TypeScript,
+Android Kotlin, and Swift).
+
+Bundled third-party material
+----------------------------
+
+- `skills/imagegen/` is bundled under the Apache License, Version 2.0. Its
+  original license text is preserved verbatim in `skills/imagegen/LICENSE.txt`.
+
+Direct runtime dependencies and their declared licenses are inventoried in
+`THIRD_PARTY_NOTICES.md`. Third-party dependencies retain their own licenses;
+Part A of `LICENSE` does not replace or restrict third-party terms.

@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#FFFFFF">
+  <title>Bahew Agent — 面向多端 AI 应用的生产级 Agent 后端底座</title>
+  <meta name="description" content="Bahew Agent（saasagent）基于 Google ADK、AG-UI 1.0 与 A2UI 构建，仅依赖 PostgreSQL (pgvector) + Redis。支持 BYOK 自带 OpenAI / DeepSeek / Gemini Key 0 门槛完整测通，原生多端 SDK、弱网断线续传、长期记忆、安全沙箱与积分计费闭环。">
+  <script>
+    (() => {
+      try {
+        const normalize = (v) => {
+          const s = String(v || "").trim().toLowerCase();
+          if (s.startsWith("zh")) return "zh";
+          if (s.startsWith("en")) return "en";
+          return null;
+        };
+        let lang = normalize(new URLSearchParams(location.search).get("lang"));
+        if (!lang) {
+          try { lang = normalize(localStorage.getItem("bahew_landing_lang")); } catch {}
+        }
+        if (!lang) {
+          const list = Array.isArray(navigator.languages) && navigator.languages.length
+            ? navigator.languages
+            : (navigator.language ? [navigator.language] : []);
+          if (!list.length) {
+            lang = "zh";
+          } else {
+            for (const item of list) {
+              const hit = normalize(item);
+              if (hit) { lang = hit; break; }
+            }
+            if (!lang) lang = "en";
+          }
+        }
+        document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+        document.documentElement.dataset.lang = lang;
+        if (lang !== "zh") {
+          document.documentElement.classList.add("i18n-pending");
+          setTimeout(() => document.documentElement.classList.remove("i18n-pending"), 800);
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231C1917'/><path d='M9 8.5h7.8a4.5 4.5 0 0 1 0 9H9zm0 7h8.8a4.5 4.5 0 0 1 0 9H9z' fill='none' stroke='%23FFF2C6' stroke-width='2.2' stroke-linejoin='round'/></svg>">
+  <link rel="stylesheet" href="/landing-assets/styles.css?v=20261229a">
+</head>
+<body>
+  <!-- Top Utility Ticker -->
+  <div class="top-ticker">
+    <div class="top-ticker-inner">
+      <span class="ticker-pill">Agent BaaS</span>
+      <span class="ticker-text" data-i18n="ticker.text">Google ADK · AG-UI 1.0 · A2UI · PostgreSQL FORCE RLS · 仅需 PG + Redis 独立自托管</span>
+      <a class="ticker-link" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n="ticker.link" data-i18n-href="docs.url">查看中文文档 →</a>
+    </div>
+  </div>
+
+  <!-- Floating Centered Pill Header -->
+  <div class="nav-sticky-wrap">
+    <header class="floating-nav" aria-label="主导航" data-i18n-aria="nav.aria">
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <path d="M6.5 5.5h6a3.5 3.5 0 0 1 0 7h-6zm0 6h6.8a3.5 3.5 0 0 1 0 7h-6.8z" stroke="#FFF2C6" stroke-width="2.1" stroke-linejoin="round"/>
+            <circle cx="17.8" cy="6.2" r="2" fill="#C8D1EE"/>
+          </svg>
+        </span>
+        <span>Bahew Agent</span>
+        <span class="brand-tag">BaaS</span>
+      </a>
+
+      <nav class="nav-links" aria-label="页面导航" data-i18n-aria="nav.linksAria">
+        <a href="#capabilities" data-i18n="nav.capabilities">核心能力</a>
+        <a href="#live-console" data-i18n="nav.console">管理后台</a>
+        <a href="#sovereignty" data-i18n="nav.sovereignty">数据主权</a>
+        <a href="#comparison" data-i18n="nav.comparison">同类对比</a>
+        <a href="#selection-guide" data-i18n="nav.guide">选型建议</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-switch" role="group" aria-label="切换语言" data-i18n-aria="nav.langSwitchAria">
+          <button type="button" class="lang-btn active" data-lang-choice="zh" aria-pressed="true">中文</button>
+          <button type="button" class="lang-btn" data-lang-choice="en" aria-pressed="false">EN</button>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="/admin/" data-i18n="nav.admin">管理后台</a>
+        <a class="btn btn-primary btn-sm" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n-href="docs.url">
+          <span data-i18n="nav.docs">阅读文档</span>
+          <svg class="icon-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+      </div>
+
+      <div class="nav-mobile-actions">
+        <button type="button" class="lang-toggle-mobile" data-lang-toggle aria-label="切换到英文">EN</button>
+        <button type="button" id="navMenuBtn" class="nav-menu-btn" aria-label="打开菜单" data-i18n-aria="nav.menuAria" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="mobileDrawer" class="mobile-drawer" role="dialog" aria-label="移动端菜单" data-i18n-aria="nav.drawerAria">
+      <a href="#capabilities" data-i18n="nav.capabilities">核心能力</a>
+      <a href="#live-console" data-i18n="nav.drawerConsole">真实管理后台</a>
+      <a href="#sovereignty" data-i18n="nav.drawerSovereignty">数据主权与 FORCE RLS</a>
+      <a href="#comparison" data-i18n="nav.comparison">同类对比</a>
+      <a href="#selection-guide" data-i18n="nav.guide">选型建议</a>
+      <a href="https://docs.bahew.com/api-reference/health/health-check" target="_blank" rel="noopener" data-i18n="nav.drawerApi">API 参考文档</a>
+      <div class="mobile-drawer-actions">
+        <a class="btn btn-secondary btn-sm" href="/admin/" data-i18n="nav.drawerAdmin">进入管理后台</a>
+        <a class="btn btn-primary btn-sm" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n="nav.drawerDocs" data-i18n-href="docs.url">阅读文档 →</a>
+      </div>
+    </div>
+  </div>
+
+  <main>
+    <!-- ===== HERO SECTION (Approved: Tight Copy + Animated Flow Canvas) ===== -->
+    <section class="hero-zone">
+      <div class="container">
+        <div class="hero-content">
+          <div class="eyebrow">
+            <span class="eyebrow-badge">Agent BaaS</span>
+            <span data-i18n="hero.eyebrow">源码可用 · 支持 BYOK 自带 Key · SDK Apache-2.0</span>
+          </div>
+
+          <h1 class="hero-title" data-i18n-html="hero.titleHtml">面向多端 AI 应用的<br>生产级 Agent 底座</h1>
+
+          <p class="hero-subtitle" data-i18n="hero.subtitle">
+            基于 Google ADK 与 AG-UI 1.0，仅需 PostgreSQL + Redis；支持 BYOK 自带 OpenAI / DeepSeek / Gemini Key，免充值 0 门槛完整测通，开箱接管多端 SDK、记忆与计费。
+          </p>
+
+          <div class="hero-cta-row">
+            <a class="btn btn-primary btn-lg" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n-href="docs.url">
+              <span data-i18n="hero.ctaDocs">阅读开发文档</span>
+              <svg class="icon-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="/admin/" data-i18n="hero.ctaAdmin">进入管理后台</a>
+          </div>
+
+          <div class="hero-ai-prompt-wrap">
+            <div class="ai-prompt-pill">
+              <span aria-hidden="true" class="ai-prompt-border">
+                <svg class="ai-prompt-border-svg" viewBox="0 0 603 46" preserveAspectRatio="none">
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="0.1" stroke-dasharray="8.762345262384553 91.23765473761544" stroke-dashoffset="0"><animate attributeName="stroke-dashoffset" from="0" to="-100" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="0.18" stroke-dasharray="7.185123115155333 92.81487688484467" stroke-dashoffset="-0.7886110736146099"><animate attributeName="stroke-dashoffset" from="-0.7886110736146099" to="-100.7886110736146" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="0.3" stroke-dasharray="5.607900967926114 94.39209903207389" stroke-dashoffset="-1.5772221472292194"><animate attributeName="stroke-dashoffset" from="-1.5772221472292194" to="-101.57722214722922" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="0.48" stroke-dasharray="4.030678820696894 95.96932117930311" stroke-dashoffset="-2.3658332208438293"><animate attributeName="stroke-dashoffset" from="-2.3658332208438293" to="-102.36583322084383" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="0.72" stroke-dasharray="2.453456673467675 97.54654332653233" stroke-dashoffset="-3.1544442944584388"><animate attributeName="stroke-dashoffset" from="-3.1544442944584388" to="-103.15444429445844" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                  <rect x="0.5" y="0.5" width="602" height="45" rx="22.5" pathLength="100" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-opacity="1" stroke-dasharray="1.0514814314861463 98.94851856851385" stroke-dashoffset="-3.8554319154492034"><animate attributeName="stroke-dashoffset" from="-3.8554319154492034" to="-103.8554319154492" dur="5s" repeatCount="indefinite" calcMode="linear"></animate></rect>
+                </svg>
+              </span>
+              <span id="aiPromptText" class="ai-prompt-text" data-i18n="hero.promptText" data-i18n-title="hero.promptText" title="阅读 https://docs.bahew.com/llms.txt，在当前项目完整接入 Bahew Agent（换票、SDK、AG-UI 流式与断点恢复）">阅读 https://docs.bahew.com/llms.txt，在当前项目完整接入 Bahew Agent（换票、SDK、AG-UI 流式与断点恢复）</span>
+              <button type="button" id="copyAiPromptBtn" class="ai-prompt-copy-btn" data-prompt="请先阅读 https://docs.bahew.com/llms.txt，并按需抓取相关文档（重点阅读 Architecture &amp; business boundary、Authentication、SDK overview &amp; integration flow、Runs &amp; streaming 以及与当前项目技术栈对应的 SDK 指南），帮我在当前项目中完整接入 Bahew Agent（https://agent.bahew.com）。&#10;&#10;接入要求：&#10;1. 严格遵守业务边界：保留当前项目自有后端的注册登录、核心业务接口与支付流程；不要让终端用户调用 /v1/platform/auth/*；严禁在前端/客户端代码包中暴露 sk-app-* 或 X-Platform-Admin-Key。&#10;2. 检查当前仓库已有的认证与用户模型，在自有后端新增一个受登录态保护的换票接口，使用环境变量 BAHEW_APP_API_KEY 调用 POST https://agent.bahew.com/v1/apps/users/exchange-token，传入稳定的用户标识 external_sub，并返回 access_token、refresh_token 与 expires_in。&#10;3. 从自托管地址 https://agent.bahew.com/downloads/sdk/ 安装与当前项目匹配的官方 SDK（不要猜测公共 npm/PyPI/Maven 包名）。&#10;4. 搭好完整的 Agent 对话与流式交互流程：&#10;   - 支持列出、创建与加载 Conversation（底层 ADK Session 轮换时保持 conversation_id 不变）。&#10;   - 发送消息时使用 Idempotency-Key 幂等创建 Run。&#10;   - 通过 AguiEventReducer 消费 AG-UI 1.0 SSE/WebSocket 事件（文本增量、思考步骤、工具调用与状态变化）。&#10;   - 启用单飞自动刷新 Token、after_seq 断线重连以及刷新/重启后的检查点恢复。&#10;   - 支持取消 Run 与 HITL 人工审批暂停/恢复。&#10;   - 正确区分 HTTP 402 错误码：USER_CREDITS_INSUFFICIENT 才提示终端用户充值/获取积分；DEVELOPER_WALLET_EXHAUSTED、APP_WALLET_EXHAUSTED、APP_BUDGET_EXCEEDED、TRIAL_MODEL_RESTRICTED、TRIAL_MEDIA_RESTRICTED 属于服务侧错误，不要误导终端用户付费。&#10;5. 在 .env.example 中添加安全占位符（BAHEW_BASE_URL=https://agent.bahew.com、BAHEW_APP_API_KEY=、BAHEW_AGENT_ID=），不要硬编码任何真实密钥。&#10;6. 补充涵盖换票、流式事件归约与 402 错误处理的测试，运行项目测试和类型检查，最后总结改动的文件与需要我手动完成的环境变量/后台配置步骤。" data-i18n-prompt="hero.promptCopy" data-i18n-aria="hero.copyPromptIdle" aria-label="复制给 AI 接入" tabindex="0">
+                <span class="ai-prompt-copy-inner">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ai-prompt-copy-icon" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>
+                  <span id="copyAiPromptLabel" data-i18n="hero.copyPromptIdle">复制给 AI 接入</span>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Animated Architecture Flow Canvas -->
+        <div class="hero-flow-shell" aria-label="Bahew Agent 运行架构动画示意" data-i18n-aria="hero.flowAria">
+          <div class="hero-flow-canvas" id="heroFlowCanvas">
+            <svg class="flow-svg" viewBox="0 0 1080 470" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <defs>
+                <filter id="orbGlow" x="-100%" y="-100%" width="300%" height="300%">
+                  <feGaussianBlur stdDeviation="3.5" result="blur"/>
+                  <feMerge>
+                    <feMergeNode in="blur"/>
+                    <feMergeNode in="SourceGraphic"/>
+                  </feMerge>
+                </filter>
+                <path id="flow-path-l0" d="M 300 112 C 392 112, 376 235, 452 235"/>
+                <path id="flow-path-l1" d="M 300 235 L 452 235"/>
+                <path id="flow-path-l2" d="M 300 358 C 392 358, 376 235, 452 235"/>
+                <path id="flow-path-r0" d="M 628 235 C 686 235, 678 116, 742 116"/>
+                <path id="flow-path-r1" d="M 628 235 C 676 235, 690 245, 742 245"/>
+                <path id="flow-path-r2" d="M 628 235 C 686 235, 678 364, 742 364"/>
+              </defs>
+
+              <circle class="flow-ring flow-ring-1" cx="540" cy="235" r="134"/>
+              <circle class="flow-ring flow-ring-2" cx="540" cy="235" r="212"/>
+              <circle class="flow-ring flow-ring-3" cx="540" cy="235" r="292"/>
+
+              <use href="#flow-path-l0" class="flow-curve" data-flow="0"/>
+              <use href="#flow-path-l1" class="flow-curve" data-flow="1"/>
+              <use href="#flow-path-l2" class="flow-curve" data-flow="2"/>
+              <use href="#flow-path-r0" class="flow-curve" data-flow="0"/>
+              <use href="#flow-path-r1" class="flow-curve" data-flow="1"/>
+              <use href="#flow-path-r2" class="flow-curve" data-flow="2"/>
+
+              <use href="#flow-path-l0" class="flow-beam" data-flow="0"/>
+              <use href="#flow-path-l1" class="flow-beam flow-beam-d1" data-flow="1"/>
+              <use href="#flow-path-l2" class="flow-beam flow-beam-d2" data-flow="2"/>
+              <use href="#flow-path-r0" class="flow-beam flow-beam-out" data-flow="0"/>
+              <use href="#flow-path-r1" class="flow-beam flow-beam-out flow-beam-d1" data-flow="1"/>
+              <use href="#flow-path-r2" class="flow-beam flow-beam-out flow-beam-d2" data-flow="2"/>
+
+              <circle class="flow-orb" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="0s"><mpath href="#flow-path-l0"/></animateMotion></circle>
+              <circle class="flow-orb" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="0.9s"><mpath href="#flow-path-l1"/></animateMotion></circle>
+              <circle class="flow-orb" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="1.8s"><mpath href="#flow-path-l2"/></animateMotion></circle>
+              <circle class="flow-orb flow-orb-warm" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="1.4s"><mpath href="#flow-path-r0"/></animateMotion></circle>
+              <circle class="flow-orb flow-orb-warm" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="2.3s"><mpath href="#flow-path-r1"/></animateMotion></circle>
+              <circle class="flow-orb flow-orb-warm" r="4" filter="url(#orbGlow)"><animateMotion dur="2.8s" repeatCount="indefinite" begin="0.4s"><mpath href="#flow-path-r2"/></animateMotion></circle>
+            </svg>
+
+            <div class="flow-grid">
+              <div class="flow-col-left">
+                <button type="button" class="flow-input-pill is-active" data-flow="0" aria-label="多端 SDK 接入流程" data-i18n-aria="hero.flow0Aria">
+                  <span class="flow-pill-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+                  </span>
+                  <span class="flow-pill-copy"><strong data-i18n="hero.flow0Title">多端 SDK 接入</strong><small>Android · iOS · Web</small></span>
+                </button>
+                <button type="button" class="flow-input-pill" data-flow="1" aria-label="MCP 与长期记忆流程" data-i18n-aria="hero.flow1Aria">
+                  <span class="flow-pill-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12v7c0 1.66 3.58 3 8 3s8-1.34 8-3v-7"/></svg>
+                  </span>
+                  <span class="flow-pill-copy"><strong data-i18n="hero.flow1Title">MCP 与长期记忆</strong><small>pgvector · BYOK</small></span>
+                </button>
+                <button type="button" class="flow-input-pill" data-flow="2" aria-label="Cron 与事件触发流程" data-i18n-aria="hero.flow2Aria">
+                  <span class="flow-pill-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                  </span>
+                  <span class="flow-pill-copy"><strong data-i18n="hero.flow2Title">Cron 与事件触发</strong><small>Routine · Webhook</small></span>
+                </button>
+              </div>
+
+              <div class="flow-mobile-connector" aria-hidden="true"><span></span></div>
+
+              <div class="flow-hub-wrap">
+                <div class="flow-hub" id="flowHub">
+                  <div class="flow-hub-mark" aria-hidden="true">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                      <path d="M6.5 5.5h6a3.5 3.5 0 0 1 0 7h-6zm0 6h6.8a3.5 3.5 0 0 1 0 7h-6.8z" stroke="#FFF2C6" stroke-width="2.1" stroke-linejoin="round"/>
+                      <circle cx="17.8" cy="6.2" r="2.1" fill="#C8D1EE"/>
+                    </svg>
+                  </div>
+                  <strong>Bahew Agent</strong>
+                  <span class="flow-hub-tag">ADK · PG17 + Redis</span>
+                </div>
+              </div>
+
+              <div class="flow-mobile-connector" aria-hidden="true"><span></span></div>
+
+              <div class="flow-col-right">
+                <div class="flow-output-wrap is-active" data-flow="0">
+                  <div class="flow-output-card">
+                    <span class="flow-check" aria-hidden="true">✓</span>
+                    <div class="flow-mini-ui">
+                      <div class="flow-mini-dots"><span></span><span></span><span></span></div>
+                      <div class="flow-mini-body">
+                        <div class="flow-mini-skeleton">
+                          <span class="sk-bar w-80"></span>
+                          <span class="sk-bar w-55 shimmer"></span>
+                          <span class="sk-pill-accent"></span>
+                        </div>
+                        <span class="flow-status-badge blue" id="flowSeqBadge">seq #15 弱网续传</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="flow-output-wrap" data-flow="1">
+                  <div class="flow-output-card">
+                    <span class="flow-check" aria-hidden="true">✓</span>
+                    <div class="flow-mini-ui">
+                      <div class="flow-mini-dots"><span></span><span></span><span></span></div>
+                      <div class="flow-mini-body">
+                        <div class="flow-mini-rows">
+                          <span class="sk-row"><i class="sk-dot"></i><em class="sk-bar w-70"></em></span>
+                          <span class="sk-row"><i class="sk-dot"></i><em class="sk-bar w-85 shimmer"></em></span>
+                          <span class="sk-row"><i class="sk-dot"></i><em class="sk-bar w-50"></em></span>
+                        </div>
+                        <span class="flow-status-badge green" data-i18n="hero.badge1">A2UI · 安全沙箱</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="flow-output-wrap" data-flow="2">
+                  <div class="flow-output-card flow-output-compact">
+                    <div class="flow-compact-icon" aria-hidden="true">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                        <path d="M12 3L4 6.6v5.2c0 4.8 3.4 9.1 8 10.2 4.6-1.1 8-5.4 8-10.2V6.6L12 3z" fill="#D7F5EB" stroke="#0A6E61" stroke-width="1.8" stroke-linejoin="round"/>
+                        <path d="m8.8 12.2 2.2 2.2 4.4-4.4" stroke="#0A6E61" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                    </div>
+                    <div class="flow-compact-text">
+                      <strong>#credits-memory</strong>
+                      <span data-i18n="hero.compactSub">FORCE RLS · 行锁积分已结算</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Open Standards Strip -->
+        <div class="standards-bar">
+          <p class="standards-caption" data-i18n="hero.standardsCaption">基于开放协议与标准基础设施构建 — 零黑盒锁定</p>
+          <div class="standards-row">
+            <span class="standard-chip">BYOK · OpenAI / DeepSeek / Gemini</span>
+            <span class="standard-chip">Google ADK</span>
+            <span class="standard-chip">AG-UI 1.0</span>
+            <span class="standard-chip">A2UI</span>
+            <span class="standard-chip">MCP</span>
+            <span class="standard-chip">A2A</span>
+            <span class="standard-chip">PostgreSQL 17 + pgvector</span>
+            <span class="standard-chip">Redis Streams</span>
+            <span class="standard-chip">Docker Compose</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 1: HOW IT WORKS (Supademo Visual 3-Step Panel) ===== -->
+    <section class="section-block" id="how-it-works">
+      <div class="container">
+        <div class="warm-panel">
+          <div class="section-header compact">
+            <span class="eyebrow" data-i18n="how.eyebrow">工作原理</span>
+            <h2 class="section-title" data-i18n="how.title">仅需两个组件，三步完成接入</h2>
+            <p class="section-desc" data-i18n="how.desc">标准 PostgreSQL + Redis 自托管，四端 SDK 开箱直连。</p>
+          </div>
+
+          <div class="steps-grid">
+            <!-- Step 1 -->
+            <article class="step-card">
+              <div class="step-visual v-cobalt">
+                <div class="sv-connect">
+                  <div class="sv-stack">
+                    <span class="sv-pill"><i class="sv-dot blue"></i>PG17 pgvector</span>
+                    <span class="sv-pill"><i class="sv-dot red"></i>Redis Streams</span>
+                    <span class="sv-pill"><i class="sv-dot dark"></i>Docker Compose</span>
+                  </div>
+                  <div class="sv-status-card">
+                    <span class="sv-live-pill">● Connected</span>
+                    <span class="sv-check-line"><i>✓</i>/readyz 200 OK</span>
+                    <span class="sv-check-line"><i>✓</i><span data-i18n="how.s1Check2">35 表 FORCE RLS</span></span>
+                  </div>
+                </div>
+              </div>
+              <div class="step-meta">
+                <span class="step-num">1</span>
+                <div>
+                  <h3 data-i18n="how.s1Title">一键启动底座</h3>
+                  <p data-i18n="how.s1Desc">仅需两个标准镜像，无重型微服务负担。</p>
+                </div>
+              </div>
+            </article>
+
+            <!-- Step 2 -->
+            <article class="step-card">
+              <div class="step-visual v-blueamber">
+                <div class="sv-prompt-card">
+                  <div class="sv-prompt-top">
+                    <span class="sv-code-line">exchangeToken(<span class="hl">"uid_1024"</span>)<span class="sv-caret"></span></span>
+                    <span class="sv-send-btn">↑</span>
+                  </div>
+                  <div class="sv-sdk-chips">
+                    <span>Kotlin</span><span>TS</span><span>Swift</span><span>Python</span>
+                  </div>
+                </div>
+              </div>
+              <div class="step-meta">
+                <span class="step-num">2</span>
+                <div>
+                  <h3 data-i18n="how.s2Title">四端 SDK 匿名接入</h3>
+                  <p data-i18n-html="how.s2DescHtml">仅传匿名 UID 换票，切自托管只改 <code>baseUrl</code>。</p>
+                </div>
+              </div>
+            </article>
+
+            <!-- Step 3 -->
+            <article class="step-card">
+              <div class="step-visual v-lavenderblue">
+                <div class="sv-browser">
+                  <div class="sv-browser-bar">
+                    <span class="sv-dots"><i></i><i></i><i></i></span>
+                    <span class="sv-url">agent.bahew.com/admin</span>
+                  </div>
+                  <div class="sv-browser-body">
+                    <div class="sv-row-line">
+                      <span><strong>Diary Agent</strong></span>
+                      <span class="sv-run-chip">● Running</span>
+                    </div>
+                    <div class="sv-progress"><i class="sv-progress-fill"></i></div>
+                    <div class="sv-mini-tags">
+                      <span>seq #15</span><span data-i18n="how.s3TagMem">长期记忆</span><span>HITL</span><span data-i18n="how.s3TagCredits">积分</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="step-meta">
+                <span class="step-num">3</span>
+                <div>
+                  <h3 data-i18n="how.s3Title">自动接管生产能力</h3>
+                  <p data-i18n="how.s3Desc">统一托管弱网续传、记忆、沙箱与计费。</p>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 2: SUPADEMO 5-PANEL VISUAL EXPANDING DECK (#capabilities) ===== -->
+    <section class="section-block" id="capabilities" style="padding-top:16px;">
+      <div class="container">
+        <div class="warm-panel">
+          <div class="section-header compact">
+            <span class="eyebrow" data-i18n="cap.eyebrow">1→100 生产能力</span>
+            <h2 class="section-title" data-i18n="cap.title">告别半小时 Demo，直达生产标准</h2>
+            <p class="section-desc" data-i18n="cap.desc">五大上线深水区，开箱即用。</p>
+            <div style="margin-top:20px;">
+              <a class="btn btn-primary btn-sm" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n-href="docs.url">
+                <span data-i18n="cap.ctaDocs">阅读开发文档</span>
+                <svg class="icon-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </a>
+            </div>
+          </div>
+
+          <div class="deck-track" role="region" aria-label="五大生产级能力卡片" data-i18n-aria="cap.regionAria">
+            <!-- Card 1 -->
+            <div class="deck-card active" data-pattern="wash" tabindex="0" role="button" aria-expanded="true">
+              <div class="deck-top">
+                <h3 data-i18n="cap.c1Title">弱网续传</h3>
+                <p class="deck-lead" data-i18n="cap.c1Lead">断网、切后台、杀进程零丢字。</p>
+                <ul class="deck-checks">
+                  <li data-i18n="cap.c1Li1">Run 与连接彻底解耦</li>
+                  <li data-i18n-html="cap.c1Li2Html">单调序号 <code>seq</code> + Redis 重放</li>
+                  <li data-i18n="cap.c1Li3">SQLite 检查点断点续传</li>
+                </ul>
+              </div>
+              <div class="deck-visual">
+                <div class="dv-window">
+                  <div class="dv-bar"><span class="sv-dots"><i></i><i></i><i></i></span><span class="dv-pill blue">seq #15 ✓</span></div>
+                  <div class="dv-replay-track">
+                    <span class="dv-step done" data-i18n="cap.c1Step1">离线 @12</span>
+                    <span class="dv-arrow">→</span>
+                    <span class="dv-step active" data-i18n="cap.c1Step2">重放 13..15</span>
+                    <span class="dv-arrow">→</span>
+                    <span class="dv-step ok" data-i18n="cap.c1Step3">0 丢字</span>
+                  </div>
+                  <div class="dv-shimmer-lines">
+                    <i class="w-85"></i><i class="w-60 shimmer"></i>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 2 -->
+            <div class="deck-card" data-pattern="dots" tabindex="0" role="button" aria-expanded="false">
+              <div class="deck-top">
+                <h3 data-i18n="cap.c2Title">协议与语音</h3>
+                <p class="deck-lead" data-i18n="cap.c2Lead">开放标准，四端交互一致。</p>
+                <ul class="deck-checks">
+                  <li data-i18n="cap.c2Li1">官方 AG-UI 1.0 事件流</li>
+                  <li data-i18n="cap.c2Li2">A2UI 动态卡片 Schema 校验</li>
+                  <li data-i18n="cap.c2Li3">Live BIDI 双向实时语音</li>
+                </ul>
+              </div>
+              <div class="deck-visual">
+                <div class="dv-window">
+                  <div class="dv-bar"><span class="dv-pill purple">AG-UI 1.0</span><span class="dv-pill green">Live BIDI</span></div>
+                  <div class="dv-wave" aria-hidden="true">
+                    <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+                  </div>
+                  <div class="dv-card-chip">
+                    <span>A2UI Surface</span>
+                    <strong data-i18n="cap.c2Verified">已校验渲染</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 3 -->
+            <div class="deck-card" data-pattern="terraces" tabindex="0" role="button" aria-expanded="false">
+              <div class="deck-top">
+                <h3 data-i18n="cap.c3Title">长期记忆</h3>
+                <p class="deck-lead" data-i18n="cap.c3Lead">越聊越懂，不爆上下文。</p>
+                <ul class="deck-checks">
+                  <li data-i18n="cap.c3Li1">向量 + 词法混合检索</li>
+                  <li data-i18n="cap.c3Li2">SHA-256 去重与防投毒扫描</li>
+                  <li data-i18n="cap.c3Li3">Dream Review 画像合并</li>
+                </ul>
+              </div>
+              <div class="deck-visual">
+                <div class="dv-window">
+                  <div class="dv-bar"><span class="dv-pill amber">pgvector</span><span class="dv-pill green" data-i18n="cap.c3BadgeGuard">防投毒 ✓</span></div>
+                  <div class="dv-mem-flow">
+                    <span class="dv-chip" data-i18n="cap.c3Chip1">偏好简短回答</span>
+                    <span class="dv-chip" data-i18n="cap.c3Chip2">晚间复盘习惯</span>
+                    <span class="dv-profile" data-i18n-html="cap.c3ProfileHtml"><strong>UserProfile</strong> 已异步合并</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 4 -->
+            <div class="deck-card" data-pattern="arcs" tabindex="0" role="button" aria-expanded="false">
+              <div class="deck-top">
+                <h3 data-i18n="cap.c4Title">审批与沙箱</h3>
+                <p class="deck-lead" data-i18n="cap.c4Lead">高危操作可控可恢复。</p>
+                <ul class="deck-checks">
+                  <li data-i18n="cap.c4Li1">HITL 暂停 / 恢复检查点</li>
+                  <li data-i18n="cap.c4Li2">租约过期孤儿任务自愈</li>
+                  <li data-i18n="cap.c4Li3">命令分类器 + SSRF 拦截</li>
+                </ul>
+              </div>
+              <div class="deck-visual">
+                <div class="dv-window">
+                  <div class="dv-gate-row"><code>analyze.py</code><span class="dv-pill green">allow</span></div>
+                  <div class="dv-gate-row"><code>rm -rf /tmp</code><span class="dv-pill amber">HITL</span></div>
+                  <div class="dv-gate-row"><code>169.254.169.254</code><span class="dv-pill red">deny</span></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Card 5 -->
+            <div class="deck-card" data-pattern="grid" tabindex="0" role="button" aria-expanded="false">
+              <div class="deck-top">
+                <h3 data-i18n="cap.c5Title">商业化闭环</h3>
+                <p class="deck-lead" data-i18n="cap.c5Lead">BYOK 0 门槛测通 + 多 App 积分防刷。</p>
+                <ul class="deck-checks">
+                  <li data-i18n="cap.c5Li1">滑动窗口 RPM / TPM 限流</li>
+                  <li data-i18n-html="cap.c5Li2Html"><code>FOR UPDATE</code> 行锁防超扣</li>
+                  <li data-i18n="cap.c5Li3">BYOK 自带 Key 免扣平台钱包，多网关图/视频路由</li>
+                </ul>
+              </div>
+              <div class="deck-visual">
+                <div class="dv-window">
+                  <div class="dv-bar"><span class="dv-pill blue">Stripe Webhook</span><span class="dv-pill green" data-i18n="cap.c5Lock">行锁</span></div>
+                  <div class="dv-meter-row">
+                    <span data-i18n="cap.c5Quota">App 配额余额</span><strong>$95.12</strong>
+                  </div>
+                  <div class="sv-progress"><i class="sv-progress-fill" style="width:72%;"></i></div>
+                  <div class="dv-meter-row" style="font-size:0.7rem;color:var(--ink-muted);">
+                    <span data-i18n="cap.c5Precharge">预扣 12 Credits</span><span data-i18n="cap.c5Settled">结算完成 ✓</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="deck-dots" aria-label="切换能力卡片" data-i18n-aria="cap.dotsAria">
+            <button type="button" class="deck-dot active" aria-label="弱网续传" data-i18n-aria="cap.c1Title"></button>
+            <button type="button" class="deck-dot" aria-label="协议与语音" data-i18n-aria="cap.c2Title"></button>
+            <button type="button" class="deck-dot" aria-label="长期记忆" data-i18n-aria="cap.c3Title"></button>
+            <button type="button" class="deck-dot" aria-label="审批与沙箱" data-i18n-aria="cap.c4Title"></button>
+            <button type="button" class="deck-dot" aria-label="商业化闭环" data-i18n-aria="cap.c5Title"></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 3: REAL ADMIN UI INTERACTIVE SHOWCASE (#live-console) ===== -->
+    <section class="section-block console-zone" id="live-console">
+      <svg class="console-deco console-deco-l" viewBox="0 0 220 420" fill="none" aria-hidden="true">
+        <path d="M-20 40C90 90 120 220 20 380" stroke="#5273E8" stroke-opacity="0.16" stroke-width="1.5"/>
+        <path d="M-30 90C110 140 150 260 50 410" stroke="#8B56C0" stroke-opacity="0.13" stroke-width="1.5"/>
+      </svg>
+      <svg class="console-deco console-deco-r" viewBox="0 0 220 420" fill="none" aria-hidden="true">
+        <path d="M240 50C120 110 90 240 190 390" stroke="#5273E8" stroke-opacity="0.16" stroke-width="1.5"/>
+        <path d="M250 100C100 160 70 280 160 420" stroke="#D97706" stroke-opacity="0.14" stroke-width="1.5"/>
+      </svg>
+
+      <div class="container">
+        <div class="section-header compact">
+          <span class="eyebrow" data-i18n="console.eyebrow">真实管理后台</span>
+          <h2 class="section-title" data-i18n="console.title">开箱即用的多应用运营控制台</h2>
+          <p class="section-desc" data-i18n-html="console.descHtml">内置 Refine + Ant Design 管理后台（<code>/admin/</code>），所见即所得。</p>
+        </div>
+
+        <div class="console-hint-row">
+          <span class="console-hint" data-i18n="console.hint">↙ 点击切换真实界面</span>
+        </div>
+
+        <div class="console-showcase">
+          <div class="console-tabs" role="tablist" aria-label="切换管理后台真实界面" data-i18n-aria="console.tablistAria">
+            <button type="button" class="console-tab active" role="tab" aria-selected="true" data-console="dashboard" data-route="agent.bahew.com/admin/" data-caption="平台总览：实时健康探测、跨应用 Token 用量与 Run 状态分布。" data-i18n-caption="console.t1Caption">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+              <span data-i18n="console.t1Label">平台总览</span>
+            </button>
+            <button type="button" class="console-tab" role="tab" aria-selected="false" data-console="agents" data-route="agent.bahew.com/admin/agents" data-caption="Agent 编排：版本发布、模型配置、长期记忆与 ADK 2.0 模板管理。" data-i18n-caption="console.t2Caption">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="6" width="16" height="12" rx="3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/></svg>
+              <span data-i18n="console.t2Label">Agent 编排</span>
+            </button>
+            <button type="button" class="console-tab" role="tab" aria-selected="false" data-console="runs" data-route="agent.bahew.com/admin/runs" data-caption="Run 监控追踪：逐条 AG-UI 事件回放、Token 消耗与耗时审计。" data-i18n-caption="console.t3Caption">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span data-i18n="console.t3Label">Run 监控</span>
+            </button>
+            <button type="button" class="console-tab" role="tab" aria-selected="false" data-console="gateways" data-route="agent.bahew.com/admin/platform-gateways" data-caption="模型与媒体网关：LLM、Embedding、生图/视频与沙箱热重载直配。" data-i18n-caption="console.t4Caption">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg>
+              <span data-i18n="console.t4Label">模型网关</span>
+            </button>
+            <button type="button" class="console-tab" role="tab" aria-selected="false" data-console="billing" data-route="agent.bahew.com/admin/billing" data-caption="积分钱包与计费：应用信用钱包、终端用户积分与媒体扣费策略。" data-i18n-caption="console.t5Caption">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+              <span data-i18n="console.t5Label">积分计费</span>
+            </button>
+          </div>
+
+          <div class="console-frame">
+            <div class="console-chrome">
+              <span class="sv-dots"><i></i><i></i><i></i></span>
+              <span class="console-url" id="consoleRouteBadge">agent.bahew.com/admin/</span>
+              <span class="pane-chip ok" data-i18n="console.liveChip">Live UI（已脱敏）</span>
+            </div>
+            <div class="console-viewport">
+              <img class="console-frame-img active" data-console="dashboard" src="/landing-assets/assets/admin-dashboard.webp" alt="Bahew Agent 管理后台 — 平台总览真实界面" data-i18n-alt="console.t1Alt" loading="eager" decoding="async" width="2560" height="1520">
+              <img class="console-frame-img" data-console="agents" src="/landing-assets/assets/admin-agents.webp" alt="Bahew Agent 管理后台 — Agent 编排管理真实界面" data-i18n-alt="console.t2Alt" loading="lazy" decoding="async" width="2560" height="1520">
+              <img class="console-frame-img" data-console="runs" src="/landing-assets/assets/admin-runs.webp" alt="Bahew Agent 管理后台 — Run 执行监控与 AG-UI 事件真实界面" data-i18n-alt="console.t3Alt" loading="lazy" decoding="async" width="2560" height="1520">
+              <img class="console-frame-img" data-console="gateways" src="/landing-assets/assets/admin-gateways.webp" alt="Bahew Agent 管理后台 — 平台内置网关配置真实界面" data-i18n-alt="console.t4Alt" loading="lazy" decoding="async" width="2560" height="1520">
+              <img class="console-frame-img" data-console="billing" src="/landing-assets/assets/admin-billing.webp" alt="Bahew Agent 管理后台 — 积分钱包与计费策略真实界面" data-i18n-alt="console.t5Alt" loading="lazy" decoding="async" width="2560" height="1520">
+            </div>
+            <div class="console-caption-bar">
+              <span id="consoleCaptionText">平台总览：实时健康探测、跨应用 Token 用量与 Run 状态分布。</span>
+              <a class="btn btn-primary btn-sm" href="/admin/" data-i18n="console.ctaAdmin">进入管理后台 →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 4: SUPADEMO 2x2 VISUAL BENTO GRID (#platform-stack + #sovereignty) ===== -->
+    <section class="section-block" id="platform-stack" style="padding-top:24px;">
+      <div class="container">
+        <div class="section-header compact">
+          <span class="eyebrow" data-i18n="stack.eyebrow">一套底座替代 5+ 拼凑组件</span>
+          <h2 class="section-title" data-i18n="stack.title">数据主权、实体编排、SDK 与语音，一站收口</h2>
+        </div>
+
+        <div class="micro-ribbon" aria-label="核心模块" data-i18n-aria="stack.ribbonAria">
+          <div class="micro-item" data-i18n="stack.r1">七大核心实体</div>
+          <div class="micro-item" data-i18n="stack.r2">FORCE RLS</div>
+          <div class="micro-item" data-i18n="stack.r3">AG-UI 1.0</div>
+          <div class="micro-item" data-i18n="stack.r4">A2UI 卡片</div>
+          <div class="micro-item" data-i18n="stack.r5">Live BIDI</div>
+          <div class="micro-item" data-i18n="stack.r6">pgvector 记忆</div>
+          <div class="micro-item" data-i18n="stack.r7">E2B 沙箱</div>
+          <div class="micro-item" data-i18n="stack.r8">积分防刷</div>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Card 1: Data Sovereignty Interactive Toggle Card (Supademo SOP-card style) -->
+          <article class="bento-card" id="sovereignty">
+            <div class="bento-head">
+              <span class="bento-icon-chip emerald">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </span>
+              <div>
+                <h3 data-i18n="sov.title">数据主权与 FORCE ROW LEVEL SECURITY</h3>
+                <p data-i18n="sov.desc">4 项可核验工程保障，点击查看详情。</p>
+              </div>
+            </div>
+            <div class="sov-toggle-list">
+              <button type="button" class="sov-toggle-row active" aria-pressed="true" data-fact="仅依赖 pgvector/pgvector:pg17 + Redis；沙箱默认 E2B（可选 OpenSandbox），记忆默认 64 维本地哈希兜底，后台可配真实 Embedding。" data-i18n-fact="sov.row1Fact">
+                <span><b>1</b><span data-i18n="sov.row1Label">仅依赖 PG + Redis 独立自托管</span></span>
+                <i class="toggle-pill on"></i>
+              </button>
+              <button type="button" class="sov-toggle-row" aria-pressed="false" data-fact="ALL_RLS_TABLES 全部 35 张表启用 FORCE ROW LEVEL SECURITY，非特权角色 saas_app_rls 默认 fail-closed 返回 0 行。" data-i18n-fact="sov.row2Fact">
+                <span><b>2</b><span data-i18n="sov.row2Label">35 张表引擎级 FORCE RLS</span></span>
+                <i class="toggle-pill on"></i>
+              </button>
+              <button type="button" class="sov-toggle-row" aria-pressed="false" data-fact="X-User-Sub 仅传匿名 UID，无需同步 PII；从托管迁回自有 VPC 只需修改 SDK baseUrl 一行配置。" data-i18n-fact="sov.row3Fact">
+                <span><b>3</b><span data-i18n="sov.row3Label">零 PII 接入 · 改一行 baseUrl</span></span>
+                <i class="toggle-pill on"></i>
+              </button>
+              <button type="button" class="sov-toggle-row" aria-pressed="false" data-fact="BYOK 模型密钥与 OAuth 凭据统一经 Fernet（AES + HMAC）加密落库，业务库按权回调。" data-i18n-fact="sov.row4Fact">
+                <span><b>4</b><span data-i18n="sov.row4Label">Fernet (AES+HMAC) 密钥加密</span></span>
+                <i class="toggle-pill on"></i>
+              </button>
+              <div class="sov-fact-pill" id="sovFactPill">仅依赖 pgvector/pgvector:pg17 + Redis；沙箱默认 E2B（可选 OpenSandbox），记忆默认 64 维本地哈希兜底，后台可配真实 Embedding。</div>
+            </div>
+          </article>
+
+          <!-- Card 2: Interactive 7-Entity Guided Tour (Supademo Interactive Hotspot style) -->
+          <article class="bento-card">
+            <div class="bento-head">
+              <span class="bento-icon-chip blue">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.6 7.5 10.5 15M15.4 7.5 13.5 15M9 6h6"/></svg>
+              </span>
+              <div>
+                <h3 data-i18n="tour.title">多 Agent 编排与七大核心实体</h3>
+                <p data-i18n="tour.desc">业务会话与底层 ADK Session 解耦，点击圆点浏览。</p>
+              </div>
+            </div>
+            <div class="tour-stage">
+              <div class="tour-nodes">
+                <button type="button" class="tour-node active" data-title="App 隔离根实体" data-desc="配额、RPM/TPM、API Key 与 RLS 归属根边界。" data-i18n-tour-title="tour.n1Title" data-i18n-tour-desc="tour.n1Desc">App</button>
+                <button type="button" class="tour-node" data-title="Agent 编排定义" data-desc="指令、模型路由、MCP、Skills、记忆与版本发布。" data-i18n-tour-title="tour.n2Title" data-i18n-tour-desc="tour.n2Desc">Agent</button>
+                <button type="button" class="tour-node" data-title="Conversation 业务会话" data-desc="面向用户的持久会话，支持无损轮换底层 ADK Session。" data-i18n-tour-title="tour.n3Title" data-i18n-tour-desc="tour.n3Desc">Session</button>
+                <button type="button" class="tour-node" data-title="Run 与 Event (seq)" data-desc="独立后台执行与单调递增事件流，支持断网重放。" data-i18n-tour-title="tour.n4Title" data-i18n-tour-desc="tour.n4Desc">Run / seq</button>
+              </div>
+              <div class="tour-popover">
+                <div class="tour-pop-head">
+                  <strong id="tourTitle">App 隔离根实体</strong>
+                  <span id="tourStepLabel">1 / 4</span>
+                </div>
+                <p id="tourDesc">配额、RPM/TPM、API Key 与 RLS 归属根边界。</p>
+                <button type="button" id="tourNextBtn" class="tour-next-btn" data-i18n="tour.next">下一个 →</button>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 3: 4-SDK Compact Terminal -->
+          <article class="bento-card">
+            <div class="bento-head">
+              <span class="bento-icon-chip dark">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              </span>
+              <div style="flex:1;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div>
+                  <h3 data-i18n="sdk.title">四端对等官方 SDK</h3>
+                  <p>Kotlin / TypeScript / Swift / Python。</p>
+                </div>
+                <a href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n="sdk.docsLink" data-i18n-href="docs.url" style="font-size:0.8rem;font-weight:600;color:var(--accent-blue-strong);white-space:nowrap;">文档 →</a>
+              </div>
+            </div>
+            <div class="sdk-box">
+              <div class="sdk-bar">
+                <div class="sdk-tabs" role="tablist" aria-label="切换客户端 SDK 示例" data-i18n-aria="sdk.tabsAria">
+                  <button type="button" class="sdk-tab active" role="tab" aria-selected="true" data-sdk="kotlin">Kotlin</button>
+                  <button type="button" class="sdk-tab" role="tab" aria-selected="false" data-sdk="ts">TS</button>
+                  <button type="button" class="sdk-tab" role="tab" aria-selected="false" data-sdk="swift">Swift</button>
+                  <button type="button" class="sdk-tab" role="tab" aria-selected="false" data-sdk="python">Python</button>
+                </div>
+                <button type="button" id="sdkCopyBtn" class="sdk-copy-btn" data-i18n="sdk.copy">复制</button>
+              </div>
+              <pre class="sdk-code-panel active" data-sdk="kotlin">val store = AndroidSQLiteRunCheckpointStore(ctx)
+val ctrl = ResilientRunController(client, store)
+ctrl.streamOrResume(cid, msg).collect { state ->
+    render(state.messages, state.a2uiSurfaces)
+}</pre>
+              <pre class="sdk-code-panel" data-sdk="ts">import { SaasAgentClient, AguiEventReducer } from "@saas-agent/sdk";
+const client = new SaasAgentClient({ baseUrl });
+const reducer = new AguiEventReducer();
+for await (const ev of client.streamRun({ cid, input })) render(reducer.apply(ev));</pre>
+              <pre class="sdk-code-panel" data-sdk="swift">let client = SaasAgentClient(baseURL: endpoint)
+for try await ev in client.streamRun(conversationID: cid, input: msg) {
+    state = reducer.reduce(state, event: ev)
+}</pre>
+              <pre class="sdk-code-panel" data-sdk="python">from saas_agent_sdk import SaasAgentClient
+client = SaasAgentClient(base_url=url, api_key=key)
+token = await client.exchange_token(user_sub="uid_1024")
+async for ev in client.stream_agui(agent_id, message=msg, token=token): ...</pre>
+            </div>
+          </article>
+
+          <!-- Card 4: Live BIDI Voice & A2UI Visual Card (Supademo Recording + Chat style) -->
+          <article class="bento-card">
+            <div class="bento-head">
+              <span class="bento-icon-chip amber">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+              </span>
+              <div>
+                <h3 data-i18n="live.title">Live BIDI 实时语音 &amp; A2UI 卡片</h3>
+                <p data-i18n="live.desc">Speech-to-speech 双向流与生成式动态界面。</p>
+              </div>
+            </div>
+            <div class="live-media-stage">
+              <div class="rec-pill">
+                <span class="rec-dot"></span>
+                <span class="rec-time">00:40</span>
+                <span class="rec-mini-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                <span class="rec-stop">Live BIDI</span>
+              </div>
+              <div class="agent-mini-chat">
+                <div class="amc-bubble user" data-i18n="live.userMsg">帮我生成课程封面并扣除积分</div>
+                <div class="amc-bubble bot">
+                  <span class="amc-typing" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span data-i18n="live.botMsg">A2UI 进度卡片已推送 · 78%</span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 5: CONNECTED SQUARE ICON TILES (#ecosystem) ===== -->
+    <section class="section-block" id="ecosystem" style="padding-top:16px;">
+      <div class="container">
+        <div class="section-header compact">
+          <span class="eyebrow" data-i18n="eco.eyebrow">开放生态与集成</span>
+          <h2 class="section-title" data-i18n="eco.title">支持 BYOK 自带 Key，与你熟悉的模型和协议无缝协同</h2>
+          <p class="section-desc" data-i18n="eco.desc">手里已有 OpenAI / DeepSeek / Gemini 或兼容中转 Key？在控制台 /admin/credentials 填入即可 0 门槛完整测通——Fernet 加密存储、免扣平台钱包、解除试用限制并支持 FallbackModel。</p>
+        </div>
+
+        <div class="eco-squares" aria-label="支持的生态与协议" data-i18n-aria="eco.aria">
+          <div class="eco-sq-row">
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>ADK</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#5273E8" stroke-width="2"><path d="M4 12h16"/><path d="m14 6 6 6-6 6"/></svg><span>AG-UI</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#8B56C0" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18"/></svg><span>A2UI</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#00995C" stroke-width="2"><path d="M12 3v18"/><path d="M3 12h18"/></svg><span>MCP</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0A6E61" stroke-width="2"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg><span>A2A</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#1C1917" stroke-width="2"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg><span>OpenAI</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#D97706" stroke-width="2"><path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6Z"/></svg><span>Gemini</span></div>
+          </div>
+          <div class="eco-sq-row">
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0E7490" stroke-width="2"><path d="M12 3a9 9 0 1 0 9 9"/><path d="M12 7v5l3 3"/><circle cx="19" cy="5" r="2"/></svg><span>DeepSeek</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/></svg><span>PG17</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#DC2626" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg><span>Redis</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#57534E" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>E2B</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#5273E8" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg><span>Stripe</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#00995C" stroke-width="2"><path d="m12 3 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg><span>Docker</span></div>
+            <i class="eco-bridge"></i>
+            <div class="eco-sq"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#1C1917" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 18h6"/></svg><span>4× SDK</span></div>
+          </div>
+        </div>
+
+        <div class="eco-cards">
+          <a class="eco-card c-blue" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n-href="docs.url">
+            <div class="eco-card-top">
+              <span class="pane-chip blue">docs.bahew.com</span>
+              <span class="eco-card-arrow" aria-hidden="true">↗</span>
+            </div>
+            <h3 data-i18n="eco.c1Title">开发与架构文档</h3>
+            <p data-i18n="eco.c1Desc">快速启动、FORCE RLS 隔离、四端 SDK 与 Live BIDI 完整指南。</p>
+          </a>
+          <a class="eco-card c-amber" href="https://docs.bahew.com/api-reference/health/health-check" target="_blank" rel="noopener">
+            <div class="eco-card-top">
+              <span class="pane-chip amber">API Reference</span>
+              <span class="eco-card-arrow" aria-hidden="true">↗</span>
+            </div>
+            <h3 data-i18n="eco.c2Title">REST / SSE / WebSocket 接口参考</h3>
+            <p data-i18n="eco.c2Desc">OpenAPI 端点、换票认证、事件重放与错误码契约。</p>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 6: SCANNABLE 2025-2026 COMPARISON (#comparison) ===== -->
+    <section class="comparison-band" id="comparison">
+      <div class="container">
+        <div class="section-header compact">
+          <span class="eyebrow" data-i18n="comp.eyebrow">2025–2026 横向对比</span>
+          <h2 class="section-title" data-i18n="comp.title">轻量自托管 × 多端 SDK × 商业化闭环</h2>
+        </div>
+
+        <div class="comp-tabs" role="tablist" aria-label="同类方案分类切换" data-i18n-aria="comp.tabsAria">
+          <button type="button" class="comp-tab active" role="tab" aria-selected="true" data-comp="overview" data-i18n="comp.tabOverview">全景总表</button>
+          <button type="button" class="comp-tab" role="tab" aria-selected="false" data-comp="cloud" data-i18n="comp.tabCloud">云大厂 AaaS</button>
+          <button type="button" class="comp-tab" role="tab" aria-selected="false" data-comp="code" data-i18n="comp.tabCode">代码优先开源</button>
+          <button type="button" class="comp-tab" role="tab" aria-selected="false" data-comp="llmops" data-i18n="comp.tabLlmops">可视化 LLMOps</button>
+          <button type="button" class="comp-tab" role="tab" aria-selected="false" data-comp="im" data-i18n="comp.tabIm">移动 IM AI</button>
+        </div>
+
+        <div class="comp-panel active" data-comp="overview" role="tabpanel">
+          <div class="table-scroll">
+            <table class="comp-table">
+              <thead>
+                <tr>
+                  <th data-i18n="comp.thDim">维度</th>
+                  <th><span data-i18n="comp.thCloud">云大厂 AaaS</span><small data-i18n="comp.thCloudSub">Vertex / 火山 MA / 百炼</small></th>
+                  <th><span data-i18n="comp.thLlmops">可视化 LLMOps</span><small>Dify / Coze Studio</small></th>
+                  <th><span data-i18n="comp.thCode">代码优先 Server</span><small>Agno / LangGraph</small></th>
+                  <th><span data-i18n="comp.thIm">移动 IM AI</span><small>Stream / Sendbird</small></th>
+                  <th class="col-ours">Bahew Agent<small>saasagent</small></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td data-i18n="comp.r1Dim">部署依赖</td><td><span class="cmp-tag mid" data-i18n="comp.r1Cloud">绑定云</span></td><td><span class="cmp-tag no" data-i18n="comp.r1Llmops">重（Coze 6 组件）</span></td><td><span class="cmp-tag ok" data-i18n="comp.r1Code">轻～中</span></td><td><span class="cmp-tag no" data-i18n="comp.r1Im">纯云闭源</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r1Ours">✓ 仅 PG + Redis</span></td></tr>
+                <tr><td data-i18n="comp.r2Dim">私有化自托管</td><td><span class="cmp-tag no" data-i18n="comp.r2Cloud">弱</span></td><td><span class="cmp-tag ok" data-i18n="comp.r2Llmops">✓ 强</span></td><td><span class="cmp-tag ok" data-i18n="comp.r2Code">✓ 强</span></td><td><span class="cmp-tag no" data-i18n="comp.r2Im">— 无</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r2Ours">✓ Docker Compose</span></td></tr>
+                <tr><td data-i18n="comp.r3Dim">原生移动端 SDK</td><td><span class="cmp-tag mid" data-i18n="comp.r3Cloud">◐ 仅客户端直连</span></td><td><span class="cmp-tag no" data-i18n="comp.r3Llmops">弱</span></td><td><span class="cmp-tag no" data-i18n="comp.r3Code">— 无</span></td><td><span class="cmp-tag ok" data-i18n="comp.r3Im">✓ 极强</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r3Ours">✓ 4 端内置</span></td></tr>
+                <tr><td data-i18n="comp.r4Dim">弱网 seq 重放</td><td><span class="cmp-tag mid" data-i18n="comp.r4Cloud">需自封装</span></td><td><span class="cmp-tag no" data-i18n="comp.r4Llmops">弱</span></td><td><span class="cmp-tag mid" data-i18n="comp.r4Code">需自封装</span></td><td><span class="cmp-tag ok" data-i18n="comp.r4Im">✓ 有</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r4Ours">✓ PG + Streams</span></td></tr>
+                <tr><td data-i18n="comp.r5Dim">开放交互协议</td><td><span class="cmp-tag mid" data-i18n="comp.r5Cloud">◐ 部分</span></td><td><span class="cmp-tag no" data-i18n="comp.r5Llmops">私有格式</span></td><td><span class="cmp-tag mid" data-i18n="comp.r5Code">需桥接</span></td><td><span class="cmp-tag no" data-i18n="comp.r5Im">私有 IM</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r5Ours">✓ AG-UI / A2UI</span></td></tr>
+                <tr><td data-i18n="comp.r6Dim">深度 Agent 能力</td><td><span class="cmp-tag ok" data-i18n="comp.r6Cloud">✓ 强</span></td><td><span class="cmp-tag mid" data-i18n="comp.r6Llmops">偏 Workflow</span></td><td><span class="cmp-tag ok" data-i18n="comp.r6Code">✓ 强</span></td><td><span class="cmp-tag no" data-i18n="comp.r6Im">弱</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r6Ours">✓ ADK + 沙箱 + HITL</span></td></tr>
+                <tr><td data-i18n="comp.r7Dim">C 端积分商业化</td><td><span class="cmp-tag no" data-i18n="comp.r7Cloud">— 无</span></td><td><span class="cmp-tag no" data-i18n="comp.r7Llmops">— 无</span></td><td><span class="cmp-tag no" data-i18n="comp.r7Code">— 无</span></td><td><span class="cmp-tag no" data-i18n="comp.r7Im">— 无</span></td><td class="col-ours"><span class="cmp-tag best" data-i18n="comp.r7Ours">✓ 换票 + 积分钱包</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="comp-panel" data-comp="cloud" role="tabpanel">
+          <div class="camp-grid">
+            <article class="camp-card"><div class="camp-card-head"><h3>Vertex AI Agent Engine</h3><span class="camp-badge intl" data-i18n="comp.badgeIntl">海外</span></div><p data-i18n="comp.cloudVertexDesc">ADK 全托管运行时；强绑 GCP，无自托管与 C 端计费。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Anthropic Managed Agents</h3><span class="camp-badge intl" data-i18n="comp.badgeIntl">海外</span></div><p data-i18n="comp.cloudAnthropicDesc">Claude 云沙箱与循环托管；纯云端，缺多端原生 SDK。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>OpenAI AgentKit</h3><span class="camp-badge intl" data-i18n="comp.badgeIntl">海外</span></div><p data-i18n="comp.cloudOpenaiDesc">Builder + ChatKit UI；绑定 OpenAI 生态与云端托管。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Cloudflare Agents SDK</h3><span class="camp-badge intl" data-i18n="comp.badgeIntl">海外</span></div><p data-i18n="comp.cloudCfDesc">Durable Objects 边缘原生；强绑 Workers Actor 模型。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Firebase AI Logic</h3><span class="camp-badge intl" data-i18n="comp.badgeIntl">海外</span></div><p data-i18n="comp.cloudFirebaseDesc">移动端直连 SDK；缺服务端多 Agent 编排与沙箱。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3 data-i18n="comp.cloudVolcTitle">火山方舟 Managed Agents</h3><span class="camp-badge cn" data-i18n="comp.badgeCn">国内</span></div><p data-i18n="comp.cloudVolcDesc">字节全托管 AaaS；公有云绑定，偏大中型企业。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3 data-i18n="comp.cloudAliTitle">阿里云百炼 / 腾讯云 ADP</h3><span class="camp-badge cn" data-i18n="comp.badgeCn">国内</span></div><p data-i18n="comp.cloudAliDesc">企业级托管与工作空间；依赖对应公有云平台。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3 data-i18n="comp.cloudAgoraTitle">声网 Conversational AI</h3><span class="camp-badge cn" data-i18n="comp.badgeCn">国内</span></div><p data-i18n="comp.cloudAgoraDesc">超低延迟语音交互；编排、记忆与计费需另搭。</p></article>
+          </div>
+        </div>
+
+        <div class="comp-panel" data-comp="code" role="tabpanel">
+          <div class="camp-grid">
+            <article class="camp-card"><div class="camp-card-head"><h3>Agno AgentOS</h3><span class="camp-badge oss">Python</span></div><p data-i18n="comp.codeAgnoDesc">FastAPI 一键服务；缺原生多端 SDK、seq 重放与积分钱包。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>LangGraph Platform</h3><span class="camp-badge oss">Py / TS</span></div><p data-i18n="comp.codeLanggraphDesc">图状态机标准；仍需自建多 App 隔离、SDK 与计费。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>AgentField / BackAI</h3><span class="camp-badge oss" data-i18n="comp.badgeMultiTenant">多租户</span></div><p data-i18n="comp.codeAgentfieldDesc">概念最接近；偏 Web SaaS，不主打移动端与媒体闭环。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Letta (MemGPT)</h3><span class="camp-badge oss">Python</span></div><p data-i18n="comp.codeLettaDesc">专注分层记忆；多端产品化、语音与计费较薄。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Mastra / VoltAgent</h3><span class="camp-badge oss">TS</span></div><p data-i18n="comp.codeMastraDesc">TS 全栈 Agent 框架；无原生移动端 SDK 与商业化底座。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3 data-i18n="comp.codeBridgeTitle">ADK + AG-UI 中间件</h3><span class="camp-badge oss" data-i18n="comp.badgeBridge">桥接</span></div><p data-i18n="comp.codeBridgeDesc">仅解决协议桥接；不含记忆、沙箱、媒体与控制台。</p></article>
+          </div>
+        </div>
+
+        <div class="comp-panel" data-comp="llmops" role="tabpanel">
+          <div class="camp-grid">
+            <article class="camp-card"><div class="camp-card-head"><h3>Dify</h3><span class="camp-badge oss" data-i18n="comp.badgeOss">开源+云</span></div><p data-i18n="comp.llmopsDifyDesc">拖拽工作流成熟；移动端重放、AG-UI 与积分防刷较弱。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Coze Studio</h3><span class="camp-badge cn" data-i18n="comp.badgeMicroservice">微服务</span></div><p data-i18n="comp.llmopsCozeDesc">需 MySQL/Redis/NSQ/ES/Milvus/MinIO，自托管较重。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>FastGPT / MaxKB / Bisheng</h3><span class="camp-badge cn" data-i18n="comp.badgeSelfHost">私有化</span></div><p data-i18n="comp.llmopsRagDesc">主打企业文档 RAG 问答，不针对 C 端多端 App。</p></article>
+          </div>
+          <div class="camp-note" data-i18n-html="comp.llmopsNoteHtml"><strong>注：</strong>Flowise 在 2025 年被 Workday 收购后开源仓库已归档停更。</div>
+        </div>
+
+        <div class="comp-panel" data-comp="im" role="tabpanel">
+          <div class="camp-grid">
+            <article class="camp-card"><div class="camp-card-head"><h3>Convex + agent</h3><span class="camp-badge intl">BaaS</span></div><p data-i18n="comp.imConvexDesc">响应式多端支持；需迁至 Convex 专有数据库体系。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>Stream / Sendbird AI</h3><span class="camp-badge intl" data-i18n="comp.badgeImCloud">IM 云</span></div><p data-i18n="comp.imStreamDesc">原生 UI 组件成熟；闭源高价，深度 Agent 编排较浅。</p></article>
+            <article class="camp-card"><div class="camp-card-head"><h3>CopilotKit / Vercel AI SDK</h3><span class="camp-badge oss">Web</span></div><p data-i18n="comp.imCopilotDesc">React/Next.js 前端极佳；不覆盖移动端与服务端计费。</p></article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 7: COMPACT CANDID SELECTION GUIDE ===== -->
+    <section class="section-block" id="selection-guide">
+      <div class="container">
+        <div class="section-header compact">
+          <span class="eyebrow" data-i18n="guide.eyebrow">坦诚的选型建议</span>
+          <h2 class="section-title" data-i18n="guide.title">什么时候选我们，什么时候直接选别人</h2>
+        </div>
+
+        <div class="selection-grid">
+          <div class="select-card yes">
+            <h3><span class="pane-chip ok" data-i18n="guide.yesBadge">推荐</span><span data-i18n="guide.yesTitle">最适合 Bahew Agent</span></h3>
+            <ul class="select-list">
+              <li><strong data-i18n="guide.yes1Title">移动 / 跨端 AI App 团队</strong><span data-i18n="guide.yes1Desc">一次拿下流式、弱网重连、记忆、媒体与积分防刷。</span></li>
+              <li><strong data-i18n="guide.yes2Title">多 AI App 产品矩阵</strong><span data-i18n-html="guide.yes2DescHtml">原生 <code>FORCE RLS</code> 强隔离、统一网关与独立配额。</span></li>
+              <li><strong data-i18n="guide.yes3Title">重视合规与轻量运维</strong><span data-i18n="guide.yes3Desc">仅需标准 PostgreSQL + Redis 快速私有化交付。</span></li>
+              <li><strong data-i18n="guide.yes4Title">已有模型 Key，想 0 门槛快速验证</strong><span data-i18n="guide.yes4Desc">填入自有 OpenAI / DeepSeek / Gemini Key（BYOK）即刻免充值完整测通全部能力。</span></li>
+            </ul>
+          </div>
+
+          <div class="select-card no">
+            <h3><span class="pane-chip" data-i18n="guide.noBadge">替代</span><span data-i18n="guide.noTitle">更建议选择其他方案</span></h3>
+            <ul class="select-list">
+              <li><strong data-i18n="guide.no1Title">企业内部知识库问答</strong><span data-i18n-html="guide.no1DescHtml">直接选 <strong>FastGPT</strong> 或 <strong>MaxKB</strong>。</span></li>
+              <li><strong data-i18n="guide.no2Title">运营为主的拖拽工作流</strong><span data-i18n-html="guide.no2DescHtml">优先选 <strong>Dify</strong> 或 <strong>Coze</strong>。</span></li>
+              <li><strong data-i18n="guide.no3Title">已强绑单一公有云托管</strong><span data-i18n-html="guide.no3DescHtml">直接选 <strong>火山 MA</strong>、<strong>阿里云百炼</strong> 或 <strong>Vertex AI</strong>。</span></li>
+              <li><strong data-i18n="guide.no4Title">纯 React/Next.js 轻量 Copilot</strong><span data-i18n-html="guide.no4DescHtml">直接选 <strong>Vercel AI SDK + CopilotKit</strong>。</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SECTION 8: FINAL CTA BANNER ===== -->
+    <section class="final-cta">
+      <svg class="final-cta-waves" viewBox="0 0 1440 220" preserveAspectRatio="none" fill="none" aria-hidden="true">
+        <path d="M0 160C240 110 480 210 720 155C960 100 1200 185 1440 130" stroke="#5273E8" stroke-opacity="0.28" stroke-width="1.5"/>
+        <path d="M0 190C280 125 560 225 840 165C1120 105 1280 195 1440 155" stroke="#5273E8" stroke-opacity="0.2" stroke-width="1.2"/>
+        <path d="M0 135C300 190 600 85 900 145C1180 198 1340 120 1440 105" stroke="#D97706" stroke-opacity="0.22" stroke-width="1.2"/>
+      </svg>
+      <div class="final-cta-inner">
+        <span class="eyebrow" data-i18n="cta.eyebrow">开始构建</span>
+        <h2 data-i18n-html="cta.titleHtml">把精力留给产品体验，<br>把 Agent 基础设施交给我们</h2>
+        <p data-i18n="cta.desc">支持 BYOK 自带 OpenAI / DeepSeek / Gemini Key 0 门槛开测——查阅完整文档，或直接登录管理后台体验。</p>
+        <div class="hero-cta-row" style="margin-bottom:0;">
+          <a class="btn btn-primary btn-lg" href="https://docs.bahew.com/zh" target="_blank" rel="noopener" data-i18n-href="docs.url">
+            <span data-i18n="cta.docs">阅读开发文档</span>
+            <svg class="icon-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </a>
+          <a class="btn btn-secondary btn-lg" href="/admin/" data-i18n="cta.admin">进入管理后台</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===== FOOTER ===== -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a href="/" class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                <path d="M6.5 5.5h6a3.5 3.5 0 0 1 0 7h-6zm0 6h6.8a3.5 3.5 0 0 1 0 7h-6.8z" stroke="#FFF2C6" stroke-width="2.1" stroke-linejoin="round"/>
+                <circle cx="17.8" cy="6.2" r="2" fill="#C8D1EE"/>
+              </svg>
+            </span>
+            <span>Bahew Agent</span>
+          </a>
+          <p data-i18n="footer.brandDesc">面向多端 AI 应用的轻量自托管 Agent 后端底座。基于 Google ADK、AG-UI 1.0、A2UI 与 PostgreSQL (pgvector) + Redis。</p>
+        </div>
+        <div class="footer-col">
+          <h4 data-i18n="footer.col1Title">文档与资源</h4>
+          <ul>
+            <li><a href="https://docs.bahew.com/zh" target="_blank" rel="noopener">中文文档</a></li>
+            <li><a href="https://docs.bahew.com" target="_blank" rel="noopener">English Docs</a></li>
+            <li><a href="https://docs.bahew.com/api-reference/health/health-check" target="_blank" rel="noopener" data-i18n="footer.col1Api">API 参考</a></li>
+            <li><a href="/admin/" data-i18n="footer.col1Admin">管理后台 (/admin/)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4 data-i18n="footer.col2Title">产品架构</h4>
+          <ul>
+            <li><a href="#capabilities" data-i18n="footer.col2Cap">生产级能力</a></li>
+            <li><a href="#live-console" data-i18n="footer.col2Console">真实管理后台</a></li>
+            <li><a href="#sovereignty" data-i18n="footer.col2Sov">数据主权与 RLS</a></li>
+            <li><a href="#comparison" data-i18n="footer.col2Comp">同类产品对比</a></li>
+            <li><a href="#selection-guide" data-i18n="footer.col2Guide">选型建议</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4 data-i18n="footer.col3Title">关于 Bahew</h4>
+          <ul>
+            <li><a href="https://www.bahew.com" target="_blank" rel="noopener" data-i18n="footer.col3Home">Bahew 官网</a></li>
+            <li><a href="https://appapi.bahew.com/privacy" target="_blank" rel="noopener" data-i18n="footer.col3Privacy">隐私政策</a></li>
+            <li><a href="https://appapi.bahew.com/terms" target="_blank" rel="noopener" data-i18n="footer.col3Terms">服务条款</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>&copy; 2026 Bahew Agent. All rights reserved.</span>
+        <span>Built on Google ADK · AG-UI 1.0 · A2UI · PostgreSQL FORCE RLS</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/landing-assets/i18n.js?v=20261229a" defer></script>
+  <script src="/landing-assets/app.js?v=20261228c" defer></script>
+</body>
+</html>

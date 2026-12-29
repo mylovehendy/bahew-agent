@@ -1,0 +1,257 @@
+/**
+ * Official TypeScript SDK for Universal AI Agent Server.
+ * Zero runtime dependencies — works in Browser, Node 20+, Deno, Electron, and React Native.
+ */
+
+export {
+  APP_BILLING_ERROR_CODES,
+  ApiErrorKind,
+  PAYMENT_REQUIRED_ERROR_CODES,
+  PERMISSION_DENIED_ERROR_CODES,
+  SaasAgentApiError,
+  SaasAgentError,
+  SaasAgentNetworkError,
+  SaasAgentProtocolError,
+  apiErrorKindFromStatus,
+  type ApiErrorDetail,
+} from "./error.ts";
+
+export {
+  AuthCoordinator,
+  InMemoryTokenStore,
+  isTokenSessionExpiringSoon,
+  type RuntimeAuthOptions,
+  type TokenSession,
+  type TokenStore,
+} from "./auth.ts";
+
+export {
+  EventChannel,
+  StateStore,
+  type ReadonlyStateStore,
+  type Unsubscribe,
+} from "./runtime/observable.ts";
+
+export {
+  base64ToUint8Array,
+  generateUuid,
+  uint8ArrayToBase64,
+  verifyWebhookSignature,
+  type VerifyWebhookSignatureInput,
+} from "./utils/encoding.ts";
+
+export {
+  AguiEventParser,
+  type ActivityDeltaEvent,
+  type ActivitySnapshotEvent,
+  type AguiContext,
+  type AguiEvent,
+  type AguiEventBase,
+  type AguiInterrupt,
+  type AguiSseFrame,
+  type AguiTokenUsage,
+  type AguiTool,
+  type BinaryInputContent,
+  type CustomEvent,
+  type JsonArray,
+  type JsonObject,
+  type JsonPatchOperation,
+  type JsonPrimitive,
+  type JsonValue,
+  type MessagesSnapshotEvent,
+  type RawEvent,
+  type ReasoningEncryptedValueEvent,
+  type ReasoningEndEvent,
+  type ReasoningMessageChunkEvent,
+  type ReasoningMessageContentEvent,
+  type ReasoningMessageEndEvent,
+  type ReasoningMessageStartEvent,
+  type ReasoningStartEvent,
+  type RunAgentInput,
+  type RunErrorEvent,
+  type RunFinishedEvent,
+  type RunFinishedOutcome,
+  type RunStartedEvent,
+  type StateDeltaEvent,
+  type StateSnapshotEvent,
+  type StepFinishedEvent,
+  type StepStartedEvent,
+  type SubagentErrorEvent,
+  type SubagentFinishedEvent,
+  type SubagentStartedEvent,
+  type TextMessageChunkEvent,
+  type TextMessageContentEvent,
+  type TextMessageEndEvent,
+  type TextMessageStartEvent,
+  type ToolCallArgsEvent,
+  type ToolCallEndEvent,
+  type ToolCallResultEvent,
+  type ToolCallStartEvent,
+  type UnknownEvent,
+} from "./protocol/agui.ts";
+
+export {
+  RunStatus,
+  isRunStatusActive,
+  isRunStatusTerminal,
+  normalizeRunStatus,
+  type A2uiCatalogListResponse,
+  type AdkSessionBinding,
+  type AppInfo,
+  type ArtifactDetail,
+  type ArtifactVersionInfo,
+  type BoundAgent,
+  type Conversation,
+  type ConversationState,
+  type CreateConversationRequest,
+  type CreateRoutineRequest,
+  type CreateRunRequest,
+  type DreamReviewResponse,
+  type FileMetadata,
+  type GenerateImageRequest,
+  type GenerateImageResponse,
+  type GenerateVideoRequest,
+  type GenerateVideoResponse,
+  type GeneratedImageArtifact,
+  type KnowledgeBase,
+  type KnowledgeChunkItem,
+  type KnowledgeCitation,
+  type KnowledgeDocument,
+  type KnowledgeMultiSearchRequest,
+  type KnowledgeMultiSearchResponse,
+  type KnowledgeSearchHit,
+  type KnowledgeSearchRequest,
+  type MediaGatewayBindingSummary,
+  type MediaModelCatalogItem,
+  type MediaPricingRuleSummary,
+  type MediaTaskResponse,
+  type MemoryItem,
+  type MergeMemoriesRequest,
+  type ModelCatalogResponse,
+  type ModelProviderInfo,
+  type RenewSandboxRequest,
+  type ResumeRunRequest,
+  type RewindConversationRequest,
+  type RoutineResponse,
+  type RunDreamReviewRequest,
+  type RunEventHistoryItem,
+  type RunInfo,
+  type RunStepsSummary,
+  type RuntimeLogoutRequest,
+  type RuntimeRefreshRequest,
+  type SandboxAuditLog,
+  type SandboxInfo,
+  type SaveArtifactRequest,
+  type SearchMemoryRequest,
+  type TriggerAgentRequest,
+  type TriggerAgentResponse,
+  type TriggerRoutineResponse,
+  type UpdateConversationRequest,
+  type UpdateMemoryRequest,
+  type UpdateMyProfileRequest,
+  type UpdateRoutineRequest,
+  type UpsertMemoryRequest,
+  type UpsertUserCredentialRequest,
+  type UpsertUserMemoryProfileRequest,
+  type UserCreditLedgerEntry,
+  type UserCreditWallet,
+  type UserCredentialSummaryResponse,
+  type UserMemoryProfileData,
+  type UserMemoryProfileResponse,
+  type UserProfile,
+  type UserUsageRecordItem,
+  type UserUsageSummary,
+  type WsTicketResponse,
+} from "./protocol/models.ts";
+
+export { JsonPatchApplier } from "./runtime/jsonPatch.ts";
+
+export {
+  A2uiProtocolConstants,
+  A2uiSurfaceEngine,
+  type A2uiParsedTextResult,
+  type A2uiResolvedAction,
+  type A2uiSurfaceModel,
+} from "./runtime/a2ui.ts";
+
+export {
+  AguiEventReducer,
+  RunPhase,
+  createInitialRunUiState,
+  type ActivitySurfaceState,
+  type RunUiState,
+  type StreamingReasoningMessage,
+  type StreamingTextMessage,
+  type SubagentBranchState,
+  type ToolCallState,
+} from "./runtime/reducer.ts";
+
+export { PcmAudioMeter } from "./runtime/pcmAudioMeter.ts";
+
+export {
+  AlwaysOnlineNetworkMonitor,
+  DEFAULT_RESILIENCE_POLICY,
+  InMemoryRunCheckpointStore,
+  ResilientRunController,
+  type NetworkMonitor,
+  type ResiliencePolicy,
+  type RunCheckpoint,
+  type RunCheckpointStore,
+} from "./runtime/runController.ts";
+
+export {
+  LiveAudioRoute,
+  LiveVoicePhase,
+  LiveVoiceSessionController,
+  type LiveAudioEngine,
+  type LiveCaptionEntry,
+  type LiveVoiceUiState,
+} from "./runtime/liveVoiceController.ts";
+
+export {
+  SaasAgentHttpClient,
+  type HttpRequestOptions,
+  type QueryParams,
+  type SaasAgentHttpClientOptions,
+  type StreamSseOptions,
+} from "./transport/httpClient.ts";
+
+export {
+  ConversationWebSocketClient,
+  LiveAudioBinaryFrame,
+  WsConnectionState,
+  type DecodedLiveAudioFrame,
+  type WebSocketConstructor,
+  type WsAguiEventMessage,
+  type WsLiveAguiEventMessage,
+  type WsLiveAudioFrameMessage,
+  type WsLiveErrorMessage,
+  type WsLiveStartedMessage,
+  type WsLiveStoppedMessage,
+  type WsRunCreatedMessage,
+  type WsRunStatusMessage,
+  type WsServerMessage,
+  type WsUnknownMessage,
+} from "./transport/websocket.ts";
+
+export {
+  SaasAgentClient,
+  type ClientOptions,
+  type SaasAgentConfig,
+} from "./client.ts";
+
+export {
+  BrowserAttachmentProcessor,
+  BrowserLiveAudioEngine,
+  BrowserNetworkMonitor,
+  BrowserStorageRunCheckpointStore,
+  BrowserStorageTokenStore,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  SaasAgentBrowser,
+  SaasAgentBrowserClient,
+  type AttachmentOptions,
+  type BrowserLiveAudioConfig,
+  type PreparedAttachmentPayload,
+  type SaasAgentBrowserCreateOptions,
+  type StorageLike,
+} from "./browser/index.ts";

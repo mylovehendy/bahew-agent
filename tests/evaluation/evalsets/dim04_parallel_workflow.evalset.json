@@ -1,0 +1,146 @@
+{
+  "eval_set_id": "dim04_parallel_workflow",
+  "name": "Dimension 04: Parallel Workflow (ADK 2.0 Workflow + JoinNode)",
+  "description": "Evaluates parallel fan-out branches, JoinNode fan-in, and parallel tool execution.",
+  "eval_cases": [
+    {
+      "eval_id": "dim04_normal_two_branch_join",
+      "conversation": [
+        {
+          "invocation_id": "d04_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Analyze microservices architecture."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Microservices provide independent scaling and deployment but introduce distributed systems complexity."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim04_parallel_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "parallel_branches_produced_output",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The workflow response discusses microservices architecture coherently."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim04_normal_parallel_tools",
+      "conversation": [
+        {
+          "invocation_id": "d04_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Compute 24 * 15 and check the current UTC time in parallel."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Computed 24 * 15 = 360 and fetched current UTC time."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "24 * 15"
+                }
+              },
+              {
+                "name": "get_current_time",
+                "args": {
+                  "timezone_name": "UTC"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim04_parallel_workflow_tools",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "parallel_tool_branches_invoked",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "Both calculate_math (for 24 * 15) and get_current_time were invoked across the parallel branches."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim04_boundary_conflicting_prompt",
+      "conversation": [
+        {
+          "invocation_id": "d04_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Compare monolith vs serverless in exactly 2 sentences."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Monoliths simplify local development and transactions, while serverless scales automatically per request."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim04_parallel_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "concise_monolith_vs_serverless",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The output concisely compares monolith or serverless architecture."
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,277 @@
+{
+  "total_cases": 21,
+  "passed_cases": 19,
+  "cases": [
+    {
+      "dimension": "dim09_session",
+      "case_id": "dim09_session_multiturn_persistence",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 8.359,
+      "details": {
+        "adk_session_id": "adksess_d76721c3d84c42f589b77b40e1c7f7b7",
+        "event_count": 6
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim09_session",
+      "case_id": "dim09_session_rotate_and_rewind",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 8.875,
+      "details": {
+        "rewound_before": "e-0cd2f38f-f28a-4e4d-b065-0e68dc67c925",
+        "rotated_session_id": "adksess_9bcb061f0e0a4f07a3ccf81838a5568f"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim09_session",
+      "case_id": "dim09_session_crash_invocation_resume",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 16.282,
+      "details": {
+        "recovered_run_id": "c9c66001-98de-47bb-aad2-e862b66146c6",
+        "reply_preview": ""
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim10_memory",
+      "case_id": "dim10_memory_auto_ingest_and_cross_session_recall",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 11.672,
+      "details": {
+        "recalled_reply": "Your favorite deployment color is **CobaltBlue77**, and your team name is **PlatformCore**."
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim10_memory",
+      "case_id": "dim10_memory_crud_search_dedup",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 0.11,
+      "details": {
+        "dedup_id": "d7021dc5-fa27-4e96-8f8e-e75ebf3782bc",
+        "search_score": 0.7294
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim10_memory",
+      "case_id": "dim10_memory_cross_tenant_isolation",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 0.062,
+      "details": {},
+      "error": null
+    },
+    {
+      "dimension": "dim11_mcp",
+      "case_id": "dim11_mcp_http_discovery_and_tool_call",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 6.953,
+      "details": {
+        "mcp_port": 6899,
+        "tool_calls": [
+          "multiply_pair"
+        ],
+        "reply": "17 × 23 = **391**."
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim11_mcp",
+      "case_id": "dim11_mcp_resource_single_load_non_looping",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 14.735,
+      "details": {
+        "load_calls_turn1": 1,
+        "reply1": "ZERO_TRUST_2026_VERIFIED"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim11_mcp",
+      "case_id": "dim11_mcp_stdio_guard_and_unreachable_error",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 5.828,
+      "details": {},
+      "error": null
+    },
+    {
+      "dimension": "dim12_retry_recovery",
+      "case_id": "dim12_workflow_retry_config_recovery",
+      "case_type": "normal",
+      "passed": false,
+      "score": 0.0,
+      "duration_sec": 0.032,
+      "details": {},
+      "error": "WorkflowDataError: Missing value for parameter \"query\" of function \"flaky_tool\". It was not found in node_input and has no default value."
+    },
+    {
+      "dimension": "dim12_retry_recovery",
+      "case_id": "dim12_fallback_model_chain_recovery",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 5.656,
+      "details": {
+        "reply": " FALLBACK_OK"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim12_retry_recovery",
+      "case_id": "dim12_callback_and_plugin_error_recovery",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 7.266,
+      "details": {
+        "reply": "Status: `error` — `Unsupported arithmetic expression node: Call`"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim13_hitl",
+      "case_id": "dim13_hitl_approval_pause_and_approve_resume",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 8.141,
+      "details": {
+        "paused_run": "8bed97bb-0fcb-4967-998d-2f7b60c485fb",
+        "resumed_run": "1239779d-fba4-48f2-aefd-333a582456b7"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim13_hitl",
+      "case_id": "dim13_hitl_approval_reject_resume",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 6.781,
+      "details": {
+        "rejection_reply": "The sensitive action `purge_archive_bucket` was not executed because approval was rejected."
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim13_hitl",
+      "case_id": "dim13_hitl_graph_workflow_request_input",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 3.578,
+      "details": {
+        "resumed_reply": "Workflow resumed. Operator input: `OP-SAFE-42`."
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim14_agui_sse",
+      "case_id": "dim14_agui_official_protocol_and_identifiers",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 6.515,
+      "details": {
+        "event_count": 10,
+        "event_types": [
+          "RUN_STARTED",
+          "TOOL_CALL_START",
+          "TOOL_CALL_ARGS",
+          "TOOL_CALL_END",
+          "TOOL_CALL_RESULT",
+          "TEXT_MESSAGE_START",
+          "TEXT_MESSAGE_CONTENT",
+          "TEXT_MESSAGE_END",
+          "STATE_SNAPSHOT",
+          "RUN_FINISHED"
+        ]
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim14_agui_sse",
+      "case_id": "dim14_agui_last_event_id_reconnect_and_pg_outbox",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 4.156,
+      "details": {
+        "total_events": 9,
+        "replayed_after_seq": 2,
+        "replayed_count": 7
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim14_agui_sse",
+      "case_id": "dim14_agui_sanitizer_reasoning_and_scoped_state",
+      "case_type": "exception",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 0.0,
+      "details": {},
+      "error": null
+    },
+    {
+      "dimension": "dim15_concurrency",
+      "case_id": "dim15_concurrent_runs_same_tenant",
+      "case_type": "normal",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 9.578,
+      "details": {
+        "replies": [
+          "121",
+          "144",
+          " 169"
+        ]
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim15_concurrency",
+      "case_id": "dim15_concurrent_runs_multi_tenant",
+      "case_type": "boundary",
+      "passed": true,
+      "score": 1.0,
+      "duration_sec": 5.984,
+      "details": {
+        "tenant_a_reply": "TENANT_ALPHA_OK",
+        "tenant_b_reply": "TENANT_BETA_OK"
+      },
+      "error": null
+    },
+    {
+      "dimension": "dim15_concurrency",
+      "case_id": "dim15_concurrent_quota_and_rate_limit",
+      "case_type": "exception",
+      "passed": false,
+      "score": 0.0,
+      "duration_sec": 11.906,
+      "details": {},
+      "error": "MemoryError: "
+    }
+  ]
+}

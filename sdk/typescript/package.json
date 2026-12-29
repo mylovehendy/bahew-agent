@@ -1,0 +1,49 @@
+{
+  "name": "@saas-agent/sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK for Universal AI Agent Server (REST, AG-UI 1.0 SSE, resilient runs, A2UI, WebSocket & Live BIDI audio)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mylovehendy/bahew-agent.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/mylovehendy/bahew-agent/tree/main/sdk/typescript",
+  "bugs": {
+    "url": "https://github.com/mylovehendy/bahew-agent/issues"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "INTEGRATION.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "import": "./dist/browser/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}

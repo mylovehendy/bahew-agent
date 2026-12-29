@@ -1,0 +1,35 @@
+# Local development override.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  postgres:
+    ports:
+      - "5435:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d saasagent && (psql -U postgres -tc \"SELECT 1 FROM pg_database WHERE datname = 'saasagent_test'\" | grep -q 1 || psql -U postgres -c 'CREATE DATABASE saasagent_test;')"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    ports:
+      - "6382:6379"
+
+  migrate:
+    environment:
+      SAAS_AGENT_ENVIRONMENT: development
+      SAAS_AGENT_JWT_SECRET_KEY: ${SAAS_AGENT_JWT_SECRET_KEY:-local-dev-jwt-secret-key-not-for-production-2026}
+      SAAS_AGENT_MASTER_ENCRYPTION_KEY: ${SAAS_AGENT_MASTER_ENCRYPTION_KEY:-local-dev-master-encryption-key-not-for-prod-2026}
+
+  saas-agent-server:
+    environment:
+      SAAS_AGENT_ENVIRONMENT: development
+      SAAS_AGENT_SCHEMA_INIT_MODE: auto
+      SAAS_AGENT_JWT_SECRET_KEY: ${SAAS_AGENT_JWT_SECRET_KEY:-local-dev-jwt-secret-key-not-for-production-2026}
+      SAAS_AGENT_MASTER_ENCRYPTION_KEY: ${SAAS_AGENT_MASTER_ENCRYPTION_KEY:-local-dev-master-encryption-key-not-for-prod-2026}
+      SAAS_AGENT_ALLOW_MOCK_MODEL_FALLBACK: "true"
+    volumes:
+      - ./src:/app/src
+      - ./alembic:/app/alembic
+      - ./skills:/app/skills:ro
+      - ./admin/dist:/app/admin/dist:ro
+    command: ["uvicorn", "saas_agent.main:app", "--host", "0.0.0.0", "--port", "8080", "--reload"]

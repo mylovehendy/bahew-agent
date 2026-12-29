@@ -1,0 +1,176 @@
+{
+  "eval_set_id": "dim07_multi_agent",
+  "name": "Dimension 07: Multi-Agent Collaboration",
+  "description": "Evaluates transfer_to_agent sub-agent delegation, AgentTool specialist invocation, and multi-turn collaboration.",
+  "eval_cases": [
+    {
+      "eval_id": "dim07_normal_transfer_to_subagent",
+      "conversation": [
+        {
+          "invocation_id": "d07_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Calculate 99 * 11 using the math specialist."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "99 * 11 equals 1089."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "transfer_to_agent",
+                "args": {
+                  "agent_name": "math_specialist"
+                }
+              },
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "99 * 11"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim07_multi_agent_transfer",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "delegated_to_math_specialist",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The coordinator delegated to math_specialist via transfer_to_agent and calculate_math was called for 99 * 11."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim07_normal_agent_tool_delegation",
+      "conversation": [
+        {
+          "invocation_id": "d07_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Use calc_expert to compute (50 + 25) * 4 and tell me the result."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The result of (50 + 25) * 4 is 300."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calc_expert",
+                "args": {
+                  "request": "Compute (50 + 25) * 4"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim07_multi_agent_tool",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "invoked_calc_expert_agent_tool",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The orchestrator invoked the calc_expert AgentTool and returned 300."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim07_multiturn_cross_specialist",
+      "conversation": [
+        {
+          "invocation_id": "d07_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "First ask math_specialist to calculate 12 * 12."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "12 * 12 is 144."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        },
+        {
+          "invocation_id": "d07_c3_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Now add 56 to that previous result using math_specialist."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "144 + 56 is 200."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim07_multi_agent_transfer",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "multiturn_collaboration_reached_200",
+          "type": "TRAJECTORY_QUALITY",
+          "rubric_content": {
+            "text_property": "Across the 2 turns, the agents computed 144 in Turn 1 and used it in Turn 2 to produce 200 via calculate_math."
+          }
+        }
+      ]
+    }
+  ]
+}

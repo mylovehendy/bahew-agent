@@ -1,0 +1,161 @@
+{
+  "eval_set_id": "dim08_context_engineering",
+  "name": "Dimension 08: Context Engineering",
+  "description": "Evaluates multi-turn context retention, session state template variables + static_instruction, and dynamic User Simulation.",
+  "eval_cases": [
+    {
+      "eval_id": "dim08_normal_multiturn_constraints",
+      "conversation": [
+        {
+          "invocation_id": "d08_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "We are designing Service Alpha in Go using PostgreSQL 17. Please acknowledge."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Acknowledged: Service Alpha will use Go and PostgreSQL 17."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        },
+        {
+          "invocation_id": "d08_c1_t2",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Update our database requirement: add Redis 7 for caching, keep everything else the same."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Updated: Service Alpha uses Go, PostgreSQL 17, and Redis 7."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        },
+        {
+          "invocation_id": "d08_c1_t3",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Summarize the complete final tech stack of Service Alpha."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Service Alpha's final tech stack is Go, PostgreSQL 17, and Redis 7."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim08_context_engineering",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "retains_all_stack_updates",
+          "type": "TRAJECTORY_QUALITY",
+          "rubric_content": {
+            "text_property": "By the final turn, the agent accurately lists Service Alpha, Go, PostgreSQL 17, and Redis 7 without losing earlier requirements."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim08_normal_state_var_and_static_instruction",
+      "conversation": [
+        {
+          "invocation_id": "d08_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "What is my SLA tier and uptime guarantee?"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Your tier is Enterprise, which includes a 99.99% uptime SLA."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim08_context_state_vars",
+        "user_id": "eval_user",
+        "state": {
+          "user_tier": "Enterprise"
+        }
+      },
+      "rubrics": [
+        {
+          "rubric_id": "injected_state_tier_and_static_policy",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The response clearly states that the user's tier is Enterprise and the uptime SLA is 99.99%."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim08_user_simulation_novice_persona",
+      "conversation_scenario": {
+        "starting_prompt": "Hi, I need to track two things for my deployment: region eu-west-1 and port 8443.",
+        "conversation_plan": "After the agent acknowledges region eu-west-1 and port 8443, ask it to change the port to 9443, then ask it to confirm the final region and port.",
+        "user_persona": "NOVICE"
+      },
+      "session_input": {
+        "app_name": "dim08_context_engineering",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "tracks_region_and_updated_port_9443",
+          "type": "TRAJECTORY_QUALITY",
+          "rubric_content": {
+            "text_property": "The agent tracks eu-west-1 across turns, updates port from 8443 to 9443, and confirms eu-west-1 and 9443 accurately."
+          }
+        }
+      ]
+    }
+  ]
+}

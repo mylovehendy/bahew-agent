@@ -1,0 +1,138 @@
+{
+  "eval_set_id": "dim05_loop_workflow",
+  "name": "Dimension 05: Loop Workflow (ADK 2.0 Bounded Loop)",
+  "description": "Evaluates loop_workflow exit_loop termination, stop_phrase termination, and max_iterations bounded exit.",
+  "eval_cases": [
+    {
+      "eval_id": "dim05_normal_exit_loop_tool",
+      "conversation": [
+        {
+          "invocation_id": "d05_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Create a 2-bullet checklist for rotating an API key safely."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "- Generate and deploy the new API key alongside the old one.\n- Verify traffic uses the new key, then revoke the old key."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "exit_loop",
+                "args": {}
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim05_loop_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "loop_converged_with_checklist",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The loop workflow converged and produced a valid API key rotation checklist (or exit_loop confirmation)."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim05_normal_stop_phrase_or_exit",
+      "conversation": [
+        {
+          "invocation_id": "d05_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Write a 2-bullet checklist for verifying PostgreSQL backups."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "- Verify backup file integrity and checksums.\n- Perform a periodic test restore to a staging instance."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim05_loop_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "loop_produced_pg_backup_checklist",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The workflow completed cleanly and produced a 2-bullet PostgreSQL backup verification checklist."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim05_boundary_max_iterations_bound",
+      "conversation": [
+        {
+          "invocation_id": "d05_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Draft a short status line."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Iteration draft ready"
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim05_loop_workflow_bounded",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "loop_terminated_at_max_iterations",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The bounded loop terminated cleanly without infinite looping and returned 'Iteration draft ready'."
+          }
+        }
+      ]
+    }
+  ]
+}

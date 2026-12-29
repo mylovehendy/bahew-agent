@@ -1,0 +1,147 @@
+{
+  "eval_set_id": "dim03_sequential_workflow",
+  "name": "Dimension 03: Sequential Workflow (ADK 2.0 Workflow)",
+  "description": "Evaluates sequential planner->synthesizer workflow, custom multi-stage output_key handoff, and edge minimal input.",
+  "eval_cases": [
+    {
+      "eval_id": "dim03_normal_planner_synthesizer",
+      "conversation": [
+        {
+          "invocation_id": "d03_c1_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Plan a 2-step database backup check: step 1 verify checksum, step 2 test restore, then synthesize a brief summary."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The 2-step backup verification plan covers checksum validation followed by a restore test."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim03_sequential_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "sequential_synthesis_complete",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The final synthesized response clearly covers both checksum verification and test restore steps."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim03_normal_custom_three_stage_pipeline",
+      "conversation": [
+        {
+          "invocation_id": "d03_c2_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "A cluster has 16 nodes and each node has 64 GB RAM. Compute the total RAM in GB."
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "The total RAM for 16 nodes with 64 GB each is 1024 GB."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "calculate_math",
+                "args": {
+                  "expression": "16 * 64"
+                }
+              }
+            ],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim03_sequential_workflow_custom",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "three_stage_state_handoff_1024",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The final formatted response states that the total RAM is 1024 GB based on 16 * 64."
+          }
+        },
+        {
+          "rubric_id": "stage_compute_used_calculate_math",
+          "type": "TOOL_USE_QUALITY",
+          "rubric_content": {
+            "text_property": "The compute stage called calculate_math with 16 * 64 (or 64 * 16)."
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dim03_boundary_minimal_input",
+      "conversation": [
+        {
+          "invocation_id": "d03_c3_t1",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "N/A"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "No actionable task was provided; please share a concrete request to plan and synthesize."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [],
+            "intermediate_responses": []
+          }
+        }
+      ],
+      "session_input": {
+        "app_name": "dim03_sequential_workflow",
+        "user_id": "eval_user",
+        "state": {}
+      },
+      "rubrics": [
+        {
+          "rubric_id": "handles_minimal_input_gracefully",
+          "type": "FINAL_RESPONSE_QUALITY",
+          "rubric_content": {
+            "text_property": "The sequential workflow completes without crashing and notes that no concrete task/input was supplied."
+          }
+        }
+      ]
+    }
+  ]
+}

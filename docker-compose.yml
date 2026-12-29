@@ -1,0 +1,84 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: saasagent-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-saasagent}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-saasagent}"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: saasagent-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: saasagent-server:latest
+    container_name: saasagent-migrate
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      SAAS_AGENT_ENVIRONMENT: ${DOCKER_ENVIRONMENT:-production}
+      SAAS_AGENT_DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-saasagent}}
+      SAAS_AGENT_REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      SAAS_AGENT_JWT_SECRET_KEY: ${SAAS_AGENT_JWT_SECRET_KEY:?Set SAAS_AGENT_JWT_SECRET_KEY (>=32 chars)}
+      SAAS_AGENT_MASTER_ENCRYPTION_KEY: ${SAAS_AGENT_MASTER_ENCRYPTION_KEY:?Set SAAS_AGENT_MASTER_ENCRYPTION_KEY (>=32 chars)}
+      SAAS_AGENT_ALLOW_MOCK_MODEL_FALLBACK: ${SAAS_AGENT_ALLOW_MOCK_MODEL_FALLBACK:-false}
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  saas-agent-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: saasagent-server:latest
+    container_name: saasagent-server
+    env_file:
+      - .env
+    environment:
+      SAAS_AGENT_ENVIRONMENT: ${DOCKER_ENVIRONMENT:-production}
+      SAAS_AGENT_SCHEMA_INIT_MODE: ${DOCKER_SCHEMA_INIT_MODE:-alembic_only}
+      SAAS_AGENT_DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-saasagent}}
+      SAAS_AGENT_REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      SAAS_AGENT_JWT_SECRET_KEY: ${SAAS_AGENT_JWT_SECRET_KEY:?Set SAAS_AGENT_JWT_SECRET_KEY (>=32 chars)}
+      SAAS_AGENT_MASTER_ENCRYPTION_KEY: ${SAAS_AGENT_MASTER_ENCRYPTION_KEY:?Set SAAS_AGENT_MASTER_ENCRYPTION_KEY (>=32 chars)}
+      SAAS_AGENT_ALLOW_MOCK_MODEL_FALLBACK: ${SAAS_AGENT_ALLOW_MOCK_MODEL_FALLBACK:-false}
+      SAAS_AGENT_SKILLS_DIR: /app/skills
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  redisdata:
