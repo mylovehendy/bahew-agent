@@ -1,5 +1,5 @@
 # Stage 1: Build Refine Admin SPA (Node.js only exists during build, not in runtime image)
-FROM node:20-alpine AS admin-builder
+FROM node:26-alpine AS admin-builder
 
 WORKDIR /web
 
