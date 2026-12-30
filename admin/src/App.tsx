@@ -12,6 +12,7 @@ import {
   DashboardOutlined,
   DatabaseOutlined,
   FolderOutlined,
+  GlobalOutlined,
   KeyOutlined,
   MessageOutlined,
   PictureOutlined,
@@ -56,6 +57,7 @@ import { FileList } from "./pages/files/FileList";
 import { KnowledgePage } from "./pages/knowledge/KnowledgePage";
 import { MediaAdminPage } from "./pages/mediaAdmin/MediaAdminPage";
 import { MemoryList } from "./pages/memories/MemoryList";
+import { PlatformCorsPage } from "./pages/platformCors/PlatformCorsPage";
 import { PlatformGatewaysPage } from "./pages/platformGateways/PlatformGatewaysPage";
 import { PlatformUserList } from "./pages/platformUsers/PlatformUserList";
 import { RoutineList } from "./pages/routines/RoutineList";
@@ -200,6 +202,11 @@ const ALL_RESOURCES: ResourceProps[] = [
     meta: { label: "平台内置网关 (超管)", icon: <ApiOutlined />, parent: "group_platform" },
   },
   {
+    name: "platform-cors",
+    list: "/platform-cors",
+    meta: { label: "全局 CORS 白名单 (超管)", icon: <GlobalOutlined />, parent: "group_platform" },
+  },
+  {
     name: "platform-users",
     list: "/platform-users",
     meta: { label: "平台账号管理", icon: <CrownOutlined />, parent: "group_platform" },
@@ -306,6 +313,14 @@ export function App() {
                   element={
                     <SuperadminGuard>
                       <PlatformGatewaysPage />
+                    </SuperadminGuard>
+                  }
+                />
+                <Route
+                  path="/platform-cors"
+                  element={
+                    <SuperadminGuard>
+                      <PlatformCorsPage />
                     </SuperadminGuard>
                   }
                 />

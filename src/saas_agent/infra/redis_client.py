@@ -28,6 +28,7 @@ class RedisManager:
 
     BLUEPRINT_INVALIDATION_CHANNEL = "agui:cache:blueprint:invalidate"
     PLATFORM_GATEWAY_RELOAD_CHANNEL = "agui:cache:platform_gateways:reload"
+    CORS_RELOAD_CHANNEL = "agui:cache:cors:reload"
     MEMORY_INGEST_QUEUE_KEY = "agui:memory:ingest_queue"
     RUN_DISPATCH_QUEUE_KEY = "agui:run:dispatch_queue"
 

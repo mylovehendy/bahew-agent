@@ -544,6 +544,7 @@ test("filterResourcesForSession hides superadmin-only sections and renames group
     { name: "billing", meta: { label: "计费、钱包与用量", parent: "group_platform" } },
     { name: "media-admin", meta: { label: "平台媒体目录 (超管)", parent: "group_platform" } },
     { name: "platform-gateways", meta: { label: "平台内置网关 (超管)", parent: "group_platform" } },
+    { name: "platform-cors", meta: { label: "全局 CORS 白名单 (超管)", parent: "group_platform" } },
     { name: "platform-users", meta: { label: "平台账号管理", parent: "group_platform" } },
   ];
 

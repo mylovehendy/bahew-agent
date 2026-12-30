@@ -861,3 +861,14 @@ export interface PlatformGatewayProbeResponse {
   error_type?: string | null;
   error?: string | null;
 }
+
+export interface PlatformCorsSettingsResponse {
+  origins: string[];
+  allow_localhost: boolean;
+  source: "database" | "env";
+  env_origins: string[];
+  allow_credentials: boolean;
+  allowed_headers: string[];
+  exposed_headers: string[];
+  updated_at?: string | null;
+}

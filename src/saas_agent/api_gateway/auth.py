@@ -827,7 +827,7 @@ async def get_current_principal(
             else:
                 bearer_token = candidate
 
-    return await resolve_principal(
+    principal = await resolve_principal(
         settings=request.app.state.settings,
         db_manager=request.app.state.db_manager,
         bearer_token=bearer_token,
@@ -838,6 +838,8 @@ async def get_current_principal(
         x_app_slug=x_app_slug,
         redis_manager=getattr(request.app.state, "redis_manager", None),
     )
+    request.state.cors_app_id = principal.app_id
+    return principal
 
 
 async def require_app_client(
@@ -911,6 +913,7 @@ async def get_current_platform_user(
     authorization: Optional[str] = Header(default=None),
 ) -> PlatformPrincipalContext:
     """FastAPI dependency resolving an authenticated Platform User from a Platform Bearer JWT."""
+    request.state.cors_platform_plane = True
     bearer_token: Optional[str] = None
     if authorization:
         parts = authorization.strip().split(" ", 1)
@@ -932,6 +935,7 @@ async def authorize_app_creation(
     ),
 ) -> Optional[PlatformPrincipalContext]:
     """Allow app creation via either an authenticated Platform User JWT or X-Platform-Admin-Key."""
+    request.state.cors_platform_plane = True
     if authorization:
         parts = authorization.strip().split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
@@ -1009,6 +1013,7 @@ async def authorize_platform_superadmin(
     ),
 ) -> Optional[PlatformPrincipalContext]:
     """Allow platform-operator endpoints via active superadmin Platform JWT or X-Platform-Admin-Key."""
+    request.state.cors_platform_plane = True
     expected: Optional[str] = request.app.state.settings.platform_admin_api_key
     if (
         expected

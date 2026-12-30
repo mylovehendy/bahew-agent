@@ -20,6 +20,7 @@ import {
   Space,
   Switch,
   Table,
+  Tag,
   Typography,
   message,
 } from "antd";
@@ -27,6 +28,7 @@ import { useNavigate } from "react-router";
 import { StatusTag } from "../../components/StatusTag";
 import { mintAppManagementToken } from "../../lib/apiClient";
 import { authStore } from "../../lib/authStore";
+import { formatAppCorsSummary } from "../../lib/corsHelpers";
 import { formatDateTime, formatNumber } from "../../lib/format";
 import { useAuthSession } from "../../lib/useAuthSession";
 import type { AppBootstrapResponse, AppSummary } from "../../types/api";
@@ -188,6 +190,21 @@ export function AppList() {
                 {formatNumber(r.rpm_limit)} / {formatNumber(r.tpm_limit)} / {r.max_concurrent_runs}
               </span>
             )}
+          />
+          <Table.Column<AppSummary>
+            title="跨域白名单 (CORS)"
+            render={(_, record) => {
+              const summary = formatAppCorsSummary(record.settings);
+              return (
+                <Tag
+                  color={summary === "未配置" ? "default" : "blue"}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => navigate(`/apps/show/${record.id}`)}
+                >
+                  {summary}
+                </Tag>
+              );
+            }}
           />
           <Table.Column<AppSummary>
             title="创建时间"

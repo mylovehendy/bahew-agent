@@ -376,9 +376,11 @@ src/saas_agent/
 │   └── landing/                  # 公开 SaaS 官网首页静态资源 (index.html / styles.css / i18n.js / app.js)
 └── api_gateway/
     ├── auth.py                   # Platform User JWT + End-User JWT + App API Key (`sk-app-*`) + Scope 鉴权
+    ├── cors.py                   # 双层动态 CORS 管理器与零缓冲 ASGI 中间件（全局 env + 应用级白名单 + localhost 开关）
     ├── rate_limit.py             # Redis 滑动窗口 RPM、TPM 与并发 Run 配额限流
     └── routers/
         ├── platform_auth.py      # /v1/platform/auth/* (开发者注册/登录/刷新/退出/邮箱验证/密码重置)
+        ├── platform_cors.py      # /v1/platform/admin/cors (超管全局 CORS 白名单覆盖与回退)
         ├── platform_gateways.py  # /v1/platform/admin/gateways (超管内置网关直配与连通性探测)
         ├── apps.py               # /v1/apps (多App CRUD), /v1/apps/users, /v1/apps/api-keys
         ├── blueprints.py         # /v1/apps/me/blueprint (声明式蓝图导出与事务幂等 apply)

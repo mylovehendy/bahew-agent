@@ -3,6 +3,7 @@ import type { AuthSessionState } from "./authStore";
 export const SUPERADMIN_ONLY_RESOURCES = new Set<string>([
   "media-admin",
   "platform-gateways",
+  "platform-cors",
   "platform-users",
 ]);
 

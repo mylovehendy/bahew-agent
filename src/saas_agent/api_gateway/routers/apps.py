@@ -25,6 +25,10 @@ from saas_agent.api_gateway.auth import (
     issue_user_access_token,
     require_app_client,
 )
+from saas_agent.api_gateway.cors import (
+    validate_app_cors_allow_localhost,
+    validate_app_cors_origins,
+)
 from saas_agent.api_gateway.routers.users import IssueTokenRequest, UserTokenResponse
 from saas_agent.domain.exceptions import (
     DomainError,
@@ -99,6 +103,14 @@ def _normalize_and_validate_app_settings(settings_dict: dict[str, Any]) -> dict[
         raw_budget = normalized["monthly_budget_micros"]
         if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget < 0:
             raise DomainError("settings.monthly_budget_micros must be a non-negative integer")
+    if "cors_allow_origins" in normalized and normalized["cors_allow_origins"] is not None:
+        normalized["cors_allow_origins"] = validate_app_cors_origins(
+            normalized["cors_allow_origins"]
+        )
+    if "cors_allow_localhost" in normalized and normalized["cors_allow_localhost"] is not None:
+        normalized["cors_allow_localhost"] = validate_app_cors_allow_localhost(
+            normalized["cors_allow_localhost"]
+        )
     return normalized
 
 
@@ -1090,7 +1102,11 @@ async def update_owned_app(
             },
             ip_address=request.client.host if request.client else None,
         )
-        return AppSummaryResponse.from_model(app)
+        response = AppSummaryResponse.from_model(app)
+    cors_manager = getattr(request.app.state, "cors_manager", None)
+    if cors_manager is not None:
+        await cors_manager.reload_and_broadcast()
+    return response
 
 
 @router.delete("/apps/{app_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1121,6 +1137,9 @@ async def delete_owned_app(
             },
             ip_address=request.client.host if request.client else None,
         )
+    cors_manager = getattr(request.app.state, "cors_manager", None)
+    if cors_manager is not None:
+        await cors_manager.reload_and_broadcast()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

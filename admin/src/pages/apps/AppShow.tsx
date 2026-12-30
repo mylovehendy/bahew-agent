@@ -2,15 +2,19 @@ import { useEffect, useState } from "react";
 import {
   ArrowLeftOutlined,
   DeleteOutlined,
+  GlobalOutlined,
   LinkOutlined,
+  PlusOutlined,
   SaveOutlined,
 } from "@ant-design/icons";
 import { useCustom, useOne, useUpdate } from "@refinedev/core";
 import {
+  Alert,
   Button,
   Card,
   Col,
   Descriptions,
+  Divider,
   Form,
   Input,
   InputNumber,
@@ -21,12 +25,22 @@ import {
   Statistic,
   Switch,
   Table,
+  Tag,
   Typography,
   message,
 } from "antd";
 import { useNavigate, useParams } from "react-router";
 import { StatusTag } from "../../components/StatusTag";
 import { apiRequest } from "../../lib/apiClient";
+import {
+  COMMON_LOCAL_DEV_ORIGINS,
+  CORS_ALLOWED_HEADERS,
+  CORS_EXPOSED_HEADERS,
+  MAX_APP_CORS_ORIGINS,
+  extractAppCorsConfig,
+  mergeAppCorsSettings,
+  parseCorsOriginsInput,
+} from "../../lib/corsHelpers";
 import { formatDateTime, formatMicrosUsd, formatNumber } from "../../lib/format";
 import { getCustomData, getCustomList } from "../../lib/refineHelpers";
 import { useAuthSession } from "../../lib/useAuthSession";
@@ -46,6 +60,9 @@ export function AppShow() {
   const [form] = Form.useForm();
   const [bindForm] = Form.useForm();
   const [bindModalOpen, setBindModalOpen] = useState(false);
+  const [corsOrigins, setCorsOrigins] = useState<string[]>([]);
+  const [corsAllowLocalhost, setCorsAllowLocalhost] = useState(false);
+  const [corsInput, setCorsInput] = useState("");
 
   const appQuery = useOne<AppSummary>({
     resource: "apps",
@@ -79,8 +96,65 @@ export function AppShow() {
         max_concurrent_runs: app.max_concurrent_runs,
         settings_json: JSON.stringify(app.settings || {}, null, 2),
       });
+      const parsedCors = extractAppCorsConfig(app.settings);
+      setCorsOrigins(parsedCors.origins);
+      setCorsAllowLocalhost(parsedCors.allowLocalhost);
     }
   }, [app, form]);
+
+  const handleAddCorsOrigins = (rawInput: string) => {
+    const { origins, errors } = parseCorsOriginsInput(rawInput);
+    if (errors.length > 0) {
+      message.error(errors[0]);
+      return;
+    }
+    if (origins.length === 0) {
+      return;
+    }
+    const merged = [...corsOrigins];
+    let added = 0;
+    for (const origin of origins) {
+      if (!merged.includes(origin)) {
+        merged.push(origin);
+        added += 1;
+      }
+    }
+    if (merged.length > MAX_APP_CORS_ORIGINS) {
+      message.error(`最多支持配置 ${MAX_APP_CORS_ORIGINS} 个域名`);
+      return;
+    }
+    setCorsOrigins(merged);
+    setCorsInput("");
+    if (added > 0) {
+      message.success(`已添加 ${added} 个域名，请点击“保存跨域白名单”生效`);
+    }
+  };
+
+  const handleRemoveCorsOrigin = (target: string) => {
+    setCorsOrigins((prev) => prev.filter((item) => item !== target));
+  };
+
+  const handleSaveCors = () => {
+    if (!id) return;
+    const nextSettings = mergeAppCorsSettings(
+      app?.settings,
+      { origins: corsOrigins, allowLocalhost: corsAllowLocalhost },
+      { isSuperadmin },
+    );
+    updateApp(
+      {
+        resource: "apps",
+        id,
+        values: { settings: nextSettings },
+        successNotification: { message: "跨域域名白名单已更新并立即生效", type: "success" },
+      },
+      {
+        onSuccess: () => {
+          void appQuery.query.refetch();
+        },
+      },
+    );
+  };
 
   const handleSave = (values: {
     name: string;
@@ -275,8 +349,8 @@ export function AppShow() {
                 label="扩展配置 (settings JSON)"
                 extra={
                   !isSuperadmin
-                    ? "可配置 credit_deduction_scope / default_user_signup_credits；storage_quota_bytes 与 monthly_token_limit 由订阅套餐或平台超管控制。"
-                    : undefined
+                    ? "可配置 credit_deduction_scope / default_user_signup_credits（CORS 跨域白名单建议在右侧专用卡片中维护）；storage_quota_bytes 与 monthly_token_limit 由订阅套餐或平台超管控制。"
+                    : "CORS 跨域白名单建议在右侧专用卡片中维护，保存后实时热加载。"
                 }
               >
                 <Input.TextArea rows={6} style={{ fontFamily: "monospace" }} />
@@ -294,58 +368,217 @@ export function AppShow() {
         </Col>
 
         <Col xs={24} lg={12}>
-          <Card
-            title="跨应用 Agent 绑定 (/v1/apps/{id}/agents)"
-            extra={
-              <Button
-                size="small"
-                type="primary"
-                icon={<LinkOutlined />}
-                onClick={() => setBindModalOpen(true)}
-              >
-                绑定 Agent
-              </Button>
-            }
-          >
-            <Table
-              size="small"
-              rowKey="id"
-              loading={bindingsQuery.query.isLoading}
-              dataSource={bindings}
-              pagination={{ pageSize: 8 }}
-              columns={[
-                {
-                  title: "Agent",
-                  render: (_: unknown, r: AgentBindingRecord) => (
+          <Space direction="vertical" size={16} style={{ width: "100%" }}>
+            <Card
+              title={
+                <Space>
+                  <GlobalOutlined />
+                  <span>跨域域名白名单 (CORS)</span>
+                </Space>
+              }
+              loading={appQuery.query.isLoading}
+            >
+              <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message="保存后立即热生效，无需重启服务"
+                  description={
+                    <div style={{ fontSize: 12 }}>
+                      <div>
+                        仅作用于当前应用的运行时接口（<code>/v1/*</code>），严格隔离其他应用及平台控制面（
+                        <code>/v1/platform/*</code>）。
+                      </div>
+                      <div>
+                        自动放行请求头：
+                        {CORS_ALLOWED_HEADERS.map((h) => (
+                          <code key={h} style={{ marginRight: 6 }}>
+                            {h}
+                          </code>
+                        ))}
+                      </div>
+                      <div>
+                        自动暴露响应头：
+                        {CORS_EXPOSED_HEADERS.map((h) => (
+                          <code key={h} style={{ marginRight: 6 }}>
+                            {h}
+                          </code>
+                        ))}
+                      </div>
+                      <div>
+                        自托管实例若需全局放行（含平台管理接口），可在服务端环境变量配置{" "}
+                        <code>SAAS_AGENT_CORS_ALLOW_ORIGINS</code>
+                        {isSuperadmin ? (
+                          <>
+                            {" "}或{" "}
+                            <Button
+                              type="link"
+                              size="small"
+                              style={{ padding: 0, height: "auto", fontSize: 12 }}
+                              onClick={() => navigate("/platform-cors")}
+                            >
+                              前往全局 CORS 白名单配置
+                            </Button>
+                          </>
+                        ) : null}
+                        。
+                      </div>
+                    </div>
+                  }
+                />
+
+                <Space align="center" style={{ justifyContent: "space-between", width: "100%" }}>
+                  <div>
+                    <Typography.Text strong>允许本地开发回环地址</Typography.Text>
                     <div>
-                      <div>{r.agent_name}</div>
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        <code>{r.agent_slug}</code>
+                        开启后放行 <code>localhost</code> / <code>127.0.0.1</code> /{" "}
+                        <code>[::1]</code> 任意端口（仅对本应用生效）
                       </Typography.Text>
                     </div>
-                  ),
-                },
-                {
-                  title: "启用",
-                  dataIndex: "is_enabled",
-                  render: (v: boolean) => <StatusTag value={v ? "active" : "disabled"} />,
-                },
-                {
-                  title: "操作",
-                  render: (_: unknown, r: AgentBindingRecord) => (
+                  </div>
+                  <Switch
+                    checked={corsAllowLocalhost}
+                    onChange={setCorsAllowLocalhost}
+                    checkedChildren="开启"
+                    unCheckedChildren="关闭"
+                  />
+                </Space>
+
+                <Divider style={{ margin: "4px 0" }} />
+
+                <div>
+                  <Typography.Text strong>线上与指定前端域名（Origin）</Typography.Text>
+                  <Space.Compact style={{ width: "100%", marginTop: 6 }}>
+                    <Input
+                      value={corsInput}
+                      onChange={(e) => setCorsInput(e.target.value)}
+                      onPressEnter={(e) => {
+                        e.preventDefault();
+                        handleAddCorsOrigins(corsInput);
+                      }}
+                      placeholder="https://app.example.com（支持逗号或换行粘贴多个）"
+                    />
                     <Button
-                      size="small"
-                      danger
-                      icon={<DeleteOutlined />}
-                      onClick={() => void handleUnbind(r.agent_id)}
+                      icon={<PlusOutlined />}
+                      onClick={() => handleAddCorsOrigins(corsInput)}
                     >
-                      解绑
+                      添加域名
                     </Button>
-                  ),
-                },
-              ]}
-            />
-          </Card>
+                  </Space.Compact>
+                  <Space size={[6, 6]} wrap style={{ marginTop: 8 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      快捷添加本地常用：
+                    </Typography.Text>
+                    {COMMON_LOCAL_DEV_ORIGINS.map((origin) => (
+                      <Button
+                        key={origin}
+                        size="small"
+                        type="dashed"
+                        disabled={corsOrigins.includes(origin)}
+                        onClick={() => handleAddCorsOrigins(origin)}
+                      >
+                        + {origin}
+                      </Button>
+                    ))}
+                  </Space>
+                </div>
+
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    已配置域名（{corsOrigins.length}/{MAX_APP_CORS_ORIGINS}）
+                  </Typography.Text>
+                  <div style={{ marginTop: 6, minHeight: 28 }}>
+                    {corsOrigins.length === 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {corsAllowLocalhost
+                          ? "暂未添加指定域名，当前仅允许本地开发回环地址访问。"
+                          : "暂未配置应用级允许域名（仅受服务端 SAAS_AGENT_CORS_ALLOW_ORIGINS 约束）。"}
+                      </Typography.Text>
+                    ) : (
+                      <Space size={[6, 6]} wrap>
+                        {corsOrigins.map((origin) => (
+                          <Tag
+                            key={origin}
+                            closable
+                            color="blue"
+                            onClose={(e) => {
+                              e.preventDefault();
+                              handleRemoveCorsOrigin(origin);
+                            }}
+                          >
+                            <code>{origin}</code>
+                          </Tag>
+                        ))}
+                      </Space>
+                    )}
+                  </div>
+                </div>
+
+                <Button
+                  type="primary"
+                  icon={<SaveOutlined />}
+                  loading={updateMutation.isPending}
+                  onClick={handleSaveCors}
+                >
+                  保存跨域白名单
+                </Button>
+              </Space>
+            </Card>
+
+            <Card
+              title="跨应用 Agent 绑定 (/v1/apps/{id}/agents)"
+              extra={
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<LinkOutlined />}
+                  onClick={() => setBindModalOpen(true)}
+                >
+                  绑定 Agent
+                </Button>
+              }
+            >
+              <Table
+                size="small"
+                rowKey="id"
+                loading={bindingsQuery.query.isLoading}
+                dataSource={bindings}
+                pagination={{ pageSize: 8 }}
+                columns={[
+                  {
+                    title: "Agent",
+                    render: (_: unknown, r: AgentBindingRecord) => (
+                      <div>
+                        <div>{r.agent_name}</div>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          <code>{r.agent_slug}</code>
+                        </Typography.Text>
+                      </div>
+                    ),
+                  },
+                  {
+                    title: "启用",
+                    dataIndex: "is_enabled",
+                    render: (v: boolean) => <StatusTag value={v ? "active" : "disabled"} />,
+                  },
+                  {
+                    title: "操作",
+                    render: (_: unknown, r: AgentBindingRecord) => (
+                      <Button
+                        size="small"
+                        danger
+                        icon={<DeleteOutlined />}
+                        onClick={() => void handleUnbind(r.agent_id)}
+                      >
+                        解绑
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            </Card>
+          </Space>
         </Col>
       </Row>
 

@@ -24,7 +24,7 @@
 ## 主要运行路径
 
 1. **应用注册（App Bootstrap）**：平台管理员携带 `X-Platform-Admin-Key` 或平台开发者 JWT 调用 [`create_app`](../../src/saas_agent/api_gateway/routers/apps.py)，在 `db_manager.session(system=True)` 下创建 `AppModel`、默认服务 `UserModel`、默认 `AppApiKeyModel`（`sk-app-*`）并返回管理 JWT（含 `app:manage` scope）。普通开发者自助建 App 的初始配额会被封顶在默认安全上限（`rpm<=120`、`tpm<=200000`、`max_concurrent_runs<=10`）；开启严格支付校验时同步初始化 `credit_wallets(balance_micros=0, enforce_balance=True)`。
-   - **应用配额保护（`PATCH /v1/apps/{app_id}`）**：普通开发者仅允许修改名称、状态及非保留业务配置（如校验合法的 `credit_deduction_scope` / `default_user_signup_credits`）；尝试修改 `rpm_limit`/`tpm_limit`/`max_concurrent_runs` 或 `settings` 中的平台配额保留键（`storage_quota_bytes`、`monthly_token_limit`、`topup_requires_app_balance`）将返回 `403 PermissionDeniedError`，仅平台超管或订阅套餐同步流程可修改。
+   - **应用配额保护（`PATCH /v1/apps/{app_id}`）**：普通开发者仅允许修改名称、状态及非保留业务配置（如校验合法的 `credit_deduction_scope` / `default_user_signup_credits` / `cors_allow_origins` / `cors_allow_localhost`，后两者保存并提交后自动触发 [`DynamicCorsManager.reload_and_broadcast`](../../src/saas_agent/api_gateway/cors.py) 热生效）；尝试修改 `rpm_limit`/`tpm_limit`/`max_concurrent_runs` 或 `settings` 中的平台配额保留键（`storage_quota_bytes`、`monthly_token_limit`、`topup_requires_app_balance`）将返回 `403 PermissionDeniedError`，仅平台超管或订阅套餐同步流程可修改。
 2. **用户管理**（需应用级凭证 [`require_app_client`](../../src/saas_agent/api_gateway/auth.py)）：
    - 取消 B2B 组织内 `admin`/`member` 角色层级与“最后一个管理员”锁定；接入 App 可直接为自身业务用户做增删改查。
    - 创建/列出（支持 `status`、`external_sub`、`q` 搜索与 `limit`/`offset` 分页）/查询单个用户（`GET /v1/apps/users/{user_id}`）。

@@ -221,6 +221,7 @@ async def refresh_runtime_token(
         assert new_rt.app_id is not None and new_rt.user_id is not None
         app_repo = AppRepository(db_session)
         app = await app_repo.get_app(new_rt.app_id)
+        request.state.cors_app_id = app.id
         if app.status != AppStatus.ACTIVE.value:
             raise PermissionDeniedError(f"App is {app.status}")
         user = await app_repo.get_user(new_rt.app_id, new_rt.user_id)

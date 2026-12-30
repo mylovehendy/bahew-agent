@@ -7,13 +7,13 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from saas_agent.agent_runtime.artifact_service import create_artifact_service, create_blob_store
 from saas_agent.agent_runtime.credential_service import PostgresCredentialService
 from saas_agent.agent_runtime.runner_adapter import ADKRunnerAdapter
 from saas_agent.agent_runtime.session_adapter import AppScopedSessionAdapter
+from saas_agent.api_gateway.cors import DynamicCorsManager, DynamicCorsMiddleware
 from saas_agent.api_gateway.rate_limit import AppRateLimiter
 from saas_agent.api_gateway.routers import (
     admin_ui,
@@ -32,6 +32,7 @@ from saas_agent.api_gateway.routers import (
     memories,
     models,
     platform_auth,
+    platform_cors,
     platform_gateways,
     routines,
     runs,
@@ -359,6 +360,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.retention_service = retention_service
     app.state.recovery_manager = recovery_manager
 
+    cors_manager: DynamicCorsManager = app.state.cors_manager
+    cors_manager.bind_runtime(db_manager=db_manager, redis_manager=redis_manager)
+
     try:
         if settings.otel_enabled:
             from saas_agent.agent_runtime.plugins import install_otel_app_hooks
@@ -372,6 +376,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             raise DomainError(f"Unsupported SAAS_AGENT_SCHEMA_INIT_MODE: '{settings.schema_init_mode}'")
 
         await ensure_platform_superadmin(db_manager, settings)
+        await cors_manager.reload_from_db()
+        cors_manager.start_reload_listener()
         await platform_gateway_config.load_and_apply()
         platform_gateway_config.start_reload_listener()
 
@@ -387,6 +393,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         yield
     finally:
         await recovery_manager.stop()
+        await cors_manager.stop_reload_listener()
         await platform_gateway_config.stop_reload_listener()
         await coordinator.shutdown()
         await webhook_dispatcher.shutdown()
@@ -413,15 +420,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app.add_middleware(ObservabilityMiddleware, otel_enabled=cfg.otel_enabled)
 
-    if cfg.cors_allow_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=list(cfg.cors_allow_origins),
-            allow_credentials="*" not in cfg.cors_allow_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            expose_headers=["X-Run-Id", "X-Conversation-Id"],
-        )
+    cors_manager = DynamicCorsManager(settings=cfg)
+    app.state.cors_manager = cors_manager
+    app.add_middleware(DynamicCorsMiddleware, cors_manager=cors_manager)
 
     @app.exception_handler(ResourceNotFoundError)
     async def _handle_not_found(_req: Request, exc: ResourceNotFoundError) -> JSONResponse:
@@ -564,6 +565,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.include_router(platform_auth.router)
     app.include_router(platform_auth.admin_router)
     app.include_router(platform_gateways.router)
+    app.include_router(platform_cors.router)
     app.include_router(apps.router)
     app.include_router(blueprints.router)
     app.include_router(users.router)

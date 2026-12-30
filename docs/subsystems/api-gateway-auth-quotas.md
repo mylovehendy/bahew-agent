@@ -14,7 +14,10 @@
     - JWT 请求严禁通过 `X-User-Id`（跨用户）或 `X-User-Sub` 冒充其他用户，违者直接拒绝 `403 Forbidden`。
   - 终端用户第三方工具凭据薄管理 API（`/v1/user-credentials`，`GET` / `PUT /{credential_key}` / `DELETE /{credential_key}`）：要求明确终端用户身份（拒绝无 `user_id` 的纯 App Service Key），与 App LLM BYOK 接口（`/v1/credentials`）严格分离，仅返回元数据摘要且绝不回显明文 Token。
   - 应用级真实 60 秒滑动窗口请求速率限制（Redis Sorted Set + Lua RPM）、Token 速率限制（TPM）、最大并发 Run 配额（`max_concurrent_runs`）、公开认证接口（`/v1/platform/auth/{register,login,verify-email,password-reset/*}`）按 IP / 账号的滑动窗口防刷限流，以及应用/用户级最大并发 Live BIDI 会话配额（[`verify_live_session_quotas`](../../src/saas_agent/api_gateway/rate_limit.py)，详见 [live-bidi.md](live-bidi.md)）。
-  - 可配置的 CORS 中间件（`SAAS_AGENT_CORS_ALLOW_ORIGINS`）。
+  - 双层动态 CORS 中间件（[`cors.py`](../../src/saas_agent/api_gateway/cors.py)，纯 ASGI 零缓冲，兼容 AG-UI SSE 流）：
+    - 全局基线：`SAAS_AGENT_CORS_ALLOW_ORIGINS`（`.env`），同时支持超管在 `/admin/platform-cors`（`GET/PUT/DELETE /v1/platform/admin/cors`）通过 PostgreSQL `platform_gateway_settings`（键 `platform_cors_allow_origins`）覆盖并立即热生效（数据库覆盖 > `.env` 基线，含全局 `allow_localhost` 开关与一键恢复 `.env`）；同时作用于平台控制面与运行时接口（支持显式 Origin 列表或 `*`，仅显式 Origin 允许 `Access-Control-Allow-Credentials: true`）。
+    - 应用级动态白名单：通过管理后台 `/admin/apps/show/:id` 或 `PATCH /v1/apps/{app_id}` 配置 `settings.cors_allow_origins`（显式 `http(s)` Origin，禁止通配符 `*`、路径/查询/凭据，最多 50 个）与 `settings.cors_allow_localhost`（布尔开关，放行 `localhost` / `127.0.0.1` / `[::1]` 任意端口）。保存后经 Redis Pub/Sub（`agui:cache:cors:reload`）在多副本间立即热生效，应用停用或删除时立即撤销。
+    - 严格隔离：应用级白名单仅作用于该 App 的运行时接口（已认证请求按 `request.state.cors_app_id` 精确匹配，杜绝跨 App 借用），绝不作用于平台控制面路径（`/v1/platform/*`、`/v1/apps`、`/admin/*`、`/metrics`）或 `cors_platform_plane` 请求；自动放行 `Authorization`、`Idempotency-Key`、`Last-Event-ID`、`Content-Type`、`X-API-Key` 等请求头并暴露 `X-Run-Id`、`X-Conversation-Id`、`X-Request-Id`。
   - 生产环境启动期密钥安全校验（拒绝公开默认密钥与弱密钥）。
 - **不负责**：
   - 底层 ADK Agent 执行编排（由 `agent_runtime/` 与 `worker/` 负责）。
@@ -63,5 +66,5 @@
 ## 验证命令与测试覆盖
 
 ```powershell
-python -m pytest tests/mvp/test_tenancy_and_entities.py tests/phase2/test_byok_metering_quotas_and_ws.py tests/phase3/test_p0_commercial_hardening.py tests/phase3/test_p0a_hardening_fixes.py tests/phase3/test_p0b_dual_auth_and_apps.py -v
+python -m pytest tests/mvp/test_tenancy_and_entities.py tests/phase2/test_byok_metering_quotas_and_ws.py tests/phase3/test_p0_commercial_hardening.py tests/phase3/test_p0a_hardening_fixes.py tests/phase3/test_p0b_dual_auth_and_apps.py tests/phase3/test_dynamic_cors.py -v
 ```
