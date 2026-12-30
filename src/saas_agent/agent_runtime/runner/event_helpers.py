@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import AsyncGenerator
 import json
 from types import SimpleNamespace
 from typing import Any, Optional
+import uuid
 
 from ag_ui.core import (
     BaseEvent,
@@ -14,7 +16,11 @@ from ag_ui.core import (
     Interrupt,
     StateDeltaEvent,
     StateSnapshotEvent,
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
+    ToolCallStartEvent,
 )
+from ag_ui_adk import EventTranslator
 from pydantic_core import to_jsonable_python
 
 _FALLBACK_CREDENTIAL_SECRET_KEYS = frozenset(
@@ -546,3 +552,346 @@ def build_state_snapshot_event(state_snapshot: dict[str, Any]) -> StateSnapshotE
         if not is_internal_state_key(str(key))
     }
     return StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot=filtered)
+
+
+DEFAULT_EXCLUDED_STREAMING_TOOLS: frozenset[str] = frozenset(
+    {
+        "adk_request_confirmation",
+        "confirm_changes",
+        "adk_request_credential",
+        "adk_request_input",
+        "get_user_choice",
+    }
+)
+
+
+def collect_lro_tool_names(root_agent: Any) -> set[str]:
+    """Recursively collect names of LongRunningFunctionTool / is_long_running tools."""
+    from google.adk.tools.long_running_tool import LongRunningFunctionTool
+
+    names: set[str] = set()
+    stack = [root_agent]
+    seen: set[int] = set()
+    while stack:
+        agent = stack.pop()
+        if id(agent) in seen:
+            continue
+        seen.add(id(agent))
+        for tool in getattr(agent, "tools", None) or ():
+            t_name = getattr(tool, "name", None)
+            if t_name and (
+                isinstance(tool, LongRunningFunctionTool)
+                or getattr(tool, "is_long_running", False)
+            ):
+                names.add(str(t_name))
+            sub_from_tool = getattr(tool, "agent", None)
+            if sub_from_tool is not None:
+                stack.append(sub_from_tool)
+        for sub_agent in getattr(agent, "sub_agents", None) or ():
+            stack.append(sub_agent)
+    return names
+
+
+class SaasEventTranslator(EventTranslator):
+    """Extends `ag_ui_adk.EventTranslator` with lossless incremental tool-call streaming.
+
+    Handles both:
+    1. Raw JSON argument deltas (`custom_metadata["saas_streaming_fc"]`) emitted by
+       `SaasOpenAIResponsesLlm` and `SaasOpenAILlm`, supporting parallel tool calls
+       and arbitrary nested/typed JSON without lossy re-serialization.
+    2. Multi-key / typed `PartialArg` streaming (Gemini fallback path).
+
+    Also guarantees zero duplicate `TOOL_CALL_START/ARGS/END` when the final
+    non-partial aggregated ADK event arrives, and preserves `TOOL_CALL_RESULT`
+    ID remapping.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        excluded_streaming_tool_names: Optional[set[str] | frozenset[str]] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._excluded_streaming_tool_names: frozenset[str] = frozenset(
+            excluded_streaming_tool_names or ()
+        ) | DEFAULT_EXCLUDED_STREAMING_TOOLS
+        self._active_raw_fcs: dict[str, dict[str, Any]] = {}
+        self._completed_raw_fc_ids: set[str] = set()
+        self._completed_raw_fc_by_name: dict[str, list[str]] = {}
+
+    def _is_streaming_excluded(self, call_id: str, tool_name: str, lro_ids: set[str]) -> bool:
+        if call_id in lro_ids or call_id in self._client_emitted_tool_call_ids:
+            return True
+        if tool_name in self._client_tool_names:
+            return True
+        if tool_name in self._excluded_streaming_tool_names:
+            return True
+        return False
+
+    async def _close_active_raw_fc(self, call_id: str) -> AsyncGenerator[BaseEvent, None]:
+        state = self._active_raw_fcs.pop(call_id, None)
+        if state is None:
+            return
+        name = str(state.get("name") or "")
+        self._completed_raw_fc_ids.add(call_id)
+        if name:
+            self._completed_raw_fc_by_name.setdefault(name, []).append(call_id)
+        yield ToolCallEndEvent(
+            type=EventType.TOOL_CALL_END,
+            tool_call_id=call_id,
+        )
+
+    async def flush_open_streaming_tool_calls(self) -> AsyncGenerator[BaseEvent, None]:
+        """Close any open streamed tool calls before stream termination."""
+        for call_id in list(self._active_raw_fcs.keys()):
+            async for ev in self._close_active_raw_fc(call_id):
+                yield ev
+
+    async def _handle_raw_streaming_fc(
+        self,
+        fc_meta: dict[str, Any],
+        lro_ids: set[str],
+    ) -> AsyncGenerator[BaseEvent, None]:
+        call_id = str(fc_meta.get("call_id") or "").strip()
+        tool_name = str(fc_meta.get("name") or "").strip()
+        phase = str(fc_meta.get("phase") or "").strip().lower()
+        delta = fc_meta.get("delta")
+        delta_str = str(delta) if delta is not None else ""
+
+        if not call_id:
+            return
+
+        active_state = self._active_raw_fcs.get(call_id)
+        resolved_name = tool_name or (str(active_state.get("name") or "") if active_state else "")
+        if self._is_streaming_excluded(call_id, resolved_name, lro_ids):
+            return
+
+        if active_state is None and call_id not in self._completed_raw_fc_ids:
+            if not resolved_name:
+                return
+            async for ev in self._close_reasoning_stream():
+                yield ev
+            async for ev in self.force_close_streaming_message():
+                yield ev
+            if resolved_name in self._predict_state_by_tool:
+                self._predictive_state_tool_call_ids.add(call_id)
+                if resolved_name not in self._emitted_predict_state_for_tools:
+                    mappings = self._predict_state_by_tool[resolved_name]
+                    yield CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="PredictState",
+                        value=[m.to_payload() for m in mappings],
+                    )
+                    self._emitted_predict_state_for_tools.add(resolved_name)
+            self._active_raw_fcs[call_id] = {
+                "tool_call_id": call_id,
+                "name": resolved_name,
+                "started": True,
+            }
+            self.emitted_tool_call_ids.add(call_id)
+            yield ToolCallStartEvent(
+                type=EventType.TOOL_CALL_START,
+                tool_call_id=call_id,
+                tool_call_name=resolved_name,
+                parent_message_id=None,
+            )
+        elif active_state is not None and resolved_name and not active_state.get("name"):
+            active_state["name"] = resolved_name
+
+        if delta_str and call_id in self._active_raw_fcs:
+            yield ToolCallArgsEvent(
+                type=EventType.TOOL_CALL_ARGS,
+                tool_call_id=call_id,
+                delta=delta_str,
+            )
+
+        if phase == "end" and call_id in self._active_raw_fcs:
+            async for ev in self._close_active_raw_fc(call_id):
+                yield ev
+
+    async def _translate_streaming_function_call(
+        self,
+        func_call: Any,
+    ) -> AsyncGenerator[BaseEvent, None]:
+        """Enhanced Gemini `partial_args` streaming supporting multi-key & typed JSON values."""
+        tool_name = getattr(func_call, "name", None)
+        partial_args = getattr(func_call, "partial_args", None)
+        will_continue = getattr(func_call, "will_continue", None)
+
+        if tool_name and will_continue and self._active_streaming_fc_id is None:
+            if tool_name in self._client_tool_names or tool_name in self._excluded_streaming_tool_names:
+                return
+            self._active_streaming_fc_id = str(uuid.uuid4())
+            self._active_streaming_fc_name = tool_name
+            self._streaming_fc_open_paths = []
+            self._streaming_fc_started_paths = set()
+            self._streaming_fc_in_string = False
+
+            async for ev in self._close_reasoning_stream():
+                yield ev
+            async for ev in self.force_close_streaming_message():
+                yield ev
+
+            if tool_name in self._predict_state_by_tool:
+                self._predictive_state_tool_call_ids.add(self._active_streaming_fc_id)
+                if tool_name not in self._emitted_predict_state_for_tools:
+                    mappings = self._predict_state_by_tool[tool_name]
+                    yield CustomEvent(
+                        type=EventType.CUSTOM,
+                        name="PredictState",
+                        value=[m.to_payload() for m in mappings],
+                    )
+                    self._emitted_predict_state_for_tools.add(tool_name)
+
+            yield ToolCallStartEvent(
+                type=EventType.TOOL_CALL_START,
+                tool_call_id=self._active_streaming_fc_id,
+                tool_call_name=tool_name,
+                parent_message_id=None,
+            )
+            self.emitted_tool_call_ids.add(self._active_streaming_fc_id)
+        elif self._active_streaming_fc_id is None:
+            return
+
+        tool_call_id = self._active_streaming_fc_id
+        in_string = bool(getattr(self, "_streaming_fc_in_string", False))
+
+        if partial_args:
+            for partial_arg in partial_args:
+                json_path = getattr(partial_arg, "json_path", None) or ""
+                string_value = getattr(partial_arg, "string_value", None)
+                number_value = getattr(partial_arg, "number_value", None)
+                bool_value = getattr(partial_arg, "bool_value", None)
+                null_value = getattr(partial_arg, "null_value", None)
+
+                is_new_key = bool(json_path and json_path not in self._streaming_fc_started_paths)
+                if is_new_key:
+                    key = json_path.lstrip("$.")
+                    prefix = ", " if self._streaming_fc_started_paths else "{"
+                    if in_string:
+                        prefix = '"' + prefix
+                        in_string = False
+                    self._streaming_fc_started_paths.add(json_path)
+                    self._streaming_fc_open_paths.append(json_path)
+                    key_prefix = prefix + json.dumps(key, ensure_ascii=False) + ": "
+                    if string_value is not None:
+                        escaped = json.dumps(string_value, ensure_ascii=False)[1:-1]
+                        delta = key_prefix + '"' + escaped
+                        in_string = True
+                    elif bool_value is not None:
+                        delta = key_prefix + ("true" if bool_value else "false")
+                    elif number_value is not None:
+                        delta = key_prefix + json.dumps(number_value)
+                    elif null_value is not None:
+                        delta = key_prefix + "null"
+                    else:
+                        continue
+                    yield ToolCallArgsEvent(
+                        type=EventType.TOOL_CALL_ARGS,
+                        tool_call_id=tool_call_id,
+                        delta=delta,
+                    )
+                elif string_value:
+                    escaped = json.dumps(string_value, ensure_ascii=False)[1:-1]
+                    yield ToolCallArgsEvent(
+                        type=EventType.TOOL_CALL_ARGS,
+                        tool_call_id=tool_call_id,
+                        delta=escaped,
+                    )
+
+        self._streaming_fc_in_string = in_string
+
+        if not partial_args and not will_continue:
+            resolved_name = self._active_streaming_fc_name
+            if self._streaming_fc_open_paths:
+                closing = '"}' if in_string else "}"
+                yield ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=tool_call_id,
+                    delta=closing,
+                )
+            should_defer_end = (
+                resolved_name in self._streaming_lro_tool_names
+                if resolved_name
+                else False
+            )
+            if not should_defer_end:
+                yield ToolCallEndEvent(
+                    type=EventType.TOOL_CALL_END,
+                    tool_call_id=tool_call_id,
+                )
+            if resolved_name:
+                self._completed_streaming_fc_names.add(resolved_name)
+                self._last_completed_streaming_fc_name = resolved_name
+                self._last_completed_streaming_fc_id = tool_call_id
+            self._active_streaming_fc_id = None
+            self._active_streaming_fc_name = None
+            self._streaming_fc_open_paths = []
+            self._streaming_fc_started_paths = set()
+            self._streaming_fc_in_string = False
+
+    async def translate(
+        self,
+        adk_event: Any,
+        thread_id: str,
+        run_id: str,
+    ) -> AsyncGenerator[BaseEvent, None]:
+        is_partial = bool(getattr(adk_event, "partial", False))
+
+        if self._streaming_fc_args_enabled and is_partial:
+            meta = getattr(adk_event, "custom_metadata", None)
+            fc_meta = meta.get("saas_streaming_fc") if isinstance(meta, dict) else None
+            if isinstance(fc_meta, dict):
+                try:
+                    lro_ids = set(getattr(adk_event, "long_running_tool_ids", []) or [])
+                except Exception:
+                    lro_ids = set()
+                # Preserve any text/thought parts on the same partial event without double-emitting FC events.
+                content = getattr(adk_event, "content", None)
+                parts = getattr(content, "parts", None) or ()
+                if any(getattr(p, "text", None) for p in parts):
+                    async for ev in self._translate_text_content(adk_event, thread_id, run_id):
+                        yield ev
+                async for ev in self._handle_raw_streaming_fc(fc_meta, lro_ids):
+                    yield ev
+                return
+
+        if not is_partial:
+            # Close any still-open raw streamed tool calls (e.g. Chat Completions without explicit .done)
+            if self._active_raw_fcs:
+                async for ev in self.flush_open_streaming_tool_calls():
+                    yield ev
+
+            suppressed_ids: list[str] = []
+            consumed_by_name: list[tuple[str, str]] = []
+            if hasattr(adk_event, "get_function_calls"):
+                for fc in adk_event.get_function_calls() or ():
+                    fc_id = getattr(fc, "id", None)
+                    fc_name = str(getattr(fc, "name", None) or "")
+                    if fc_id and fc_id in self._completed_raw_fc_ids:
+                        suppressed_ids.append(fc_id)
+                        self._completed_raw_fc_ids.discard(fc_id)
+                        name_queue = self._completed_raw_fc_by_name.get(fc_name)
+                        if name_queue and fc_id in name_queue:
+                            name_queue.remove(fc_id)
+                            consumed_by_name.append((fc_name, fc_id))
+                    elif fc_id and fc_name and self._completed_raw_fc_by_name.get(fc_name):
+                        streamed_id = self._completed_raw_fc_by_name[fc_name].pop(0)
+                        self._completed_raw_fc_ids.discard(streamed_id)
+                        self._confirmed_to_streaming_id[fc_id] = streamed_id
+                        suppressed_ids.append(fc_id)
+                        consumed_by_name.append((fc_name, streamed_id))
+
+            if suppressed_ids:
+                original_client_ids = set(self._client_emitted_tool_call_ids)
+                self._client_emitted_tool_call_ids = original_client_ids | set(suppressed_ids)
+                try:
+                    async for ev in super().translate(adk_event, thread_id, run_id):
+                        yield ev
+                finally:
+                    self._client_emitted_tool_call_ids = original_client_ids
+                return
+
+        async for ev in super().translate(adk_event, thread_id, run_id):
+            yield ev

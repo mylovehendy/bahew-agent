@@ -1687,6 +1687,13 @@ def _get_saas_openai_llm_cls():
                                 )
                                 partial_args = tracker.handle_chunk(arguments_delta)
 
+                            acc = tool_calls_accumulated[index]
+                            fc_name = acc["name"] or ""
+                            fc_phase = "delta"
+                            if not acc.get("_stream_started") and fc_name:
+                                acc["_stream_started"] = True
+                                fc_phase = "start"
+
                             yield LlmResponse(
                                 partial=True,
                                 content=types.Content(
@@ -1694,17 +1701,22 @@ def _get_saas_openai_llm_cls():
                                     parts=[
                                         types.Part(
                                             function_call=types.FunctionCall(
-                                                id=tool_calls_accumulated[index]["id"],
-                                                name=tool_calls_accumulated[index][
-                                                    "name"
-                                                ]
-                                                or None,
+                                                id=acc["id"],
+                                                name=fc_name or None,
                                                 partial_args=partial_args or None,
                                                 will_continue=True,
                                             )
                                         )
                                     ],
                                 ),
+                                custom_metadata={
+                                    "saas_streaming_fc": {
+                                        "call_id": acc["id"] or f"call_idx_{index}",
+                                        "name": fc_name,
+                                        "phase": fc_phase,
+                                        "delta": arguments_delta or "",
+                                    }
+                                },
                             )
 
                 parts: list[types.Part] = []

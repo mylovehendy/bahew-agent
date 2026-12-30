@@ -54,10 +54,12 @@ from saas_agent.agent_runtime.runner.a2ui_bridge import (
     prepare_a2ui_run_setup,
 )
 from saas_agent.agent_runtime.runner.event_helpers import (
+    SaasEventTranslator,
     _WhitespaceMessageGuard,
     _build_interrupt_for_tool_call,
     _extract_adk_supplemental_agui_events,
     build_state_delta_event,
+    collect_lro_tool_names,
     build_state_snapshot_event,
     extract_ui_widget_events,
     is_internal_state_key,
@@ -182,13 +184,14 @@ class _StreamExecutorMixin:
         ):
             # Standalone root LlmAgent with output_schema returns its JSON directly to the caller.
             output_schema_names.discard(effective_root.name)
-        translator = EventTranslator(
+        translator = SaasEventTranslator(
             predict_state=predict_state,
             client_emitted_tool_call_ids=client_emitted_tool_call_ids,
             client_tool_names=client_tool_names if created_proxies else None,
             is_resumable=True,
             streaming_function_call_arguments=streaming_function_call_arguments,
             output_schema_agent_names=output_schema_names or None,
+            excluded_streaming_tool_names=collect_lro_tool_names(effective_root),
         )
         for proxy in created_proxies:
             proxy._translator_emitted_tool_call_ids = translator.emitted_tool_call_ids
@@ -577,6 +580,8 @@ class _StreamExecutorMixin:
 
             for confirm_evt in translator.get_and_clear_deferred_confirm_events():
                 yield _attr(confirm_evt)
+            async for tc_end_evt in translator.flush_open_streaming_tool_calls():
+                yield _attr(tc_end_evt)
             async for close_event in translator.force_close_streaming_message():
                 for filtered_evt in _filter_text_event(close_event):
                     yield _attr(filtered_evt)
@@ -906,7 +911,7 @@ class _StreamExecutorMixin:
                 emit_messages_snapshot=bool(agent_cfg.get("emit_messages_snapshot", False)),
                 frontend_tools=frontend_tools_list,
                 streaming_function_call_arguments=bool(
-                    agent_cfg.get("streaming_function_call_arguments", False)
+                    agent_cfg.get("streaming_function_call_arguments", True)
                 ),
                 a2ui_schema_manager=a2ui_schema_manager,
                 a2ui_mode=a2ui_mode,

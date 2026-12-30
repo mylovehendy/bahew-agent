@@ -706,6 +706,72 @@ class _SaasStreamAccumulator(_StreamAccumulator):
 
         responses = super().process_event(event)
 
+        # Attach lossless raw function_call streaming metadata for incremental AG-UI TOOL_CALL_* emission.
+        fc_stream_meta: dict[str, Any] | None = None
+        if event_type in ("response.output_item.added", "response.output_item.done"):
+            item = _get_value(event, "item")
+            item_type = str(_get_value(item, "type") or "")
+            if item_type == "function_call":
+                key = self._stream_output_key(event, _get_value(item, "call_id"))
+                call = self.function_calls.get(key) or {}
+                call_id = str(
+                    call.get("call_id")
+                    or _get_value(item, "call_id")
+                    or _get_value(item, "id")
+                    or key
+                )
+                call_name = str(call.get("name") or _get_value(item, "name") or "")
+                fc_stream_meta = {
+                    "call_id": call_id,
+                    "name": call_name,
+                    "phase": "start" if event_type.endswith(".added") else "end",
+                    "delta": "",
+                }
+        elif event_type == "response.function_call_arguments.delta":
+            key = self._stream_output_key(event, _get_value(event, "call_id"))
+            call = self.function_calls.get(key) or {}
+            call_id = str(call.get("call_id") or _get_value(event, "call_id") or key)
+            call_name = str(call.get("name") or _get_value(event, "name") or "")
+            arg_delta = str(_get_value(event, "delta") or "")
+            fc_stream_meta = {
+                "call_id": call_id,
+                "name": call_name,
+                "phase": "delta",
+                "delta": arg_delta,
+            }
+        elif event_type == "response.function_call_arguments.done":
+            key = self._stream_output_key(event, _get_value(event, "call_id"))
+            call = self.function_calls.get(key) or {}
+            call_id = str(call.get("call_id") or _get_value(event, "call_id") or key)
+            call_name = str(call.get("name") or _get_value(event, "name") or "")
+            fc_stream_meta = {
+                "call_id": call_id,
+                "name": call_name,
+                "phase": "end",
+                "delta": "",
+            }
+
+        if fc_stream_meta is not None:
+            attached = False
+            for resp in reversed(responses):
+                content = getattr(resp, "content", None)
+                parts = getattr(content, "parts", None) or ()
+                if any(getattr(p, "function_call", None) is not None for p in parts):
+                    existing_meta = dict(resp.custom_metadata) if isinstance(resp.custom_metadata, dict) else {}
+                    existing_meta["saas_streaming_fc"] = fc_stream_meta
+                    resp.custom_metadata = existing_meta
+                    attached = True
+                    break
+            if not attached:
+                responses.append(
+                    LlmResponse(
+                        partial=True,
+                        model_version=self.model,
+                        interaction_id=self.response_id,
+                        custom_metadata={"saas_streaming_fc": fc_stream_meta},
+                    )
+                )
+
         if event_type in ("response.output_item.added", "response.output_item.done"):
             item = _get_value(event, "item")
             item_type = str(_get_value(item, "type") or "")
