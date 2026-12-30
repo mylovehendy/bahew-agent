@@ -1104,4 +1104,43 @@ class SaasAgentClientIntegrationTest {
         assertTrue(planEx.isPlanFeatureDisabled)
         assertFalse(planEx.isAppBillingError)
     }
+
+    @Test
+    fun agentCatalogPresetsAndBlueprintEndpointsWork() = runTest {
+        server.createContext("/v1/agents/catalog") { ex ->
+            val body = """{"adk_version":"2.0","builtin_tools":[]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v1/agents/presets") { ex ->
+            val body = """[{"id":"knowledge_rag","name":"RAG","category":"rag","description":"d","template_type":"llm_assistant","parameters_schema":{}}]""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v1/apps/me/blueprint/apply") { ex ->
+            val body = """{"schema_version":"1.0","dry_run":true,"valid":true,"summary":{"agents_created":1},"agents":[{"key":"coach","action":"created"}],"agent_ids_by_slug":{},"warnings":[]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v1/apps/me/blueprint") { ex ->
+            val body = """{"schema_version":"1.0","app_id":"a1","app_slug":"demo","app_name":"Demo","knowledge_bases":[],"tools":[],"agents":[],"routines":[]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+
+        val store = InMemoryTokenStore(TokenSession(accessToken = "sk-app-test"))
+        val client = SaasAgentClient(SaasAgentConfig(baseUrl = baseUrl, tokenStore = store))
+
+        assertEquals(JsonPrimitive("2.0"), client.apps.getAgentCatalog()["adk_version"])
+        assertEquals("knowledge_rag", client.apps.listAgentPresets().single().id)
+        assertEquals(JsonPrimitive("1.0"), client.apps.exportBlueprint()["schema_version"])
+        val applied = client.apps.applyBlueprint(buildJsonObject { put("dry_run", true) })
+        assertTrue(applied.valid)
+        assertTrue(applied.dryRun)
+        assertEquals(1, applied.summary.agentsCreated)
+    }
 }

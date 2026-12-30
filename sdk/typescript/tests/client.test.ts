@@ -256,3 +256,83 @@ test("billing error code helpers and developer wallet / auth config methods", as
   const appCall = calls.find((c) => c.url.endsWith("/v1/apps"));
   assert.equal(JSON.parse(appCall?.body ?? "{}").monthly_budget_micros, 500_000);
 });
+
+test("agent catalog, presets, and blueprint export/apply endpoints", async () => {
+  const calls: Array<{ method: string; url: string; body?: string }> = [];
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    calls.push({ method, url, body: typeof init?.body === "string" ? init.body : undefined });
+    if (url.endsWith("/v1/agents/catalog")) {
+      return new Response(JSON.stringify({ adk_version: "2.0", builtin_tools: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/agents/presets")) {
+      return new Response(
+        JSON.stringify([{ id: "knowledge_rag", name: "RAG", category: "rag", description: "d", template_type: "llm_assistant", parameters_schema: {} }]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/apps/me/blueprint") && method === "GET") {
+      return new Response(
+        JSON.stringify({ schema_version: "1.0", app_id: "a1", app_slug: "demo", app_name: "Demo", knowledge_bases: [], tools: [], agents: [], routines: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/apps/me/blueprint/apply") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          dry_run: true,
+          valid: true,
+          summary: {
+            knowledge_bases_created: 0,
+            knowledge_bases_updated: 0,
+            knowledge_bases_unchanged: 0,
+            tools_created: 0,
+            tools_updated: 0,
+            tools_unchanged: 0,
+            agents_created: 1,
+            agents_updated: 0,
+            agents_unchanged: 0,
+            routines_created: 0,
+            routines_updated: 0,
+            routines_unchanged: 0,
+            documents_ingested: 0,
+          },
+          knowledge_bases: [],
+          tools: [],
+          agents: [{ id: null, key: "coach", action: "created" }],
+          routines: [],
+          agent_ids_by_slug: {},
+          warnings: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const client = new SaasAgentClient({
+    baseUrl: "https://api.example.com",
+    token: "sk-app-demo",
+    fetchImpl: mockFetch,
+  });
+
+  const catalog = await client.apps.getAgentCatalog();
+  assert.equal(catalog.adk_version, "2.0");
+  const presets = await client.apps.listAgentPresets();
+  assert.equal(presets[0]?.id, "knowledge_rag");
+  const exported = await client.apps.exportBlueprint();
+  assert.equal(exported.schema_version, "1.0");
+  const applied = await client.apps.applyBlueprint({ dry_run: true, agents: [{ slug: "coach", name: "Coach" }] });
+  assert.equal(applied.valid, true);
+  assert.equal(applied.summary.agents_created, 1);
+
+  assert.ok(calls.some((c) => c.method === "GET" && c.url.endsWith("/v1/agents/catalog")));
+  assert.ok(calls.some((c) => c.method === "GET" && c.url.endsWith("/v1/agents/presets")));
+  assert.ok(calls.some((c) => c.method === "GET" && c.url.endsWith("/v1/apps/me/blueprint")));
+  assert.ok(calls.some((c) => c.method === "POST" && c.url.endsWith("/v1/apps/me/blueprint/apply")));
+});

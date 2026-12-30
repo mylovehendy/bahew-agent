@@ -304,4 +304,36 @@ final class ClientAndResilienceTests: XCTestCase {
         XCTAssertTrue(planErr.isPlanFeatureDisabled)
         XCTAssertFalse(planErr.isAppBillingError)
     }
+
+    func testAgentCatalogPresetsAndBlueprintEndpoints() async throws {
+        let transport = MockHTTPTransport { req in
+            let path = req.url?.path ?? ""
+            if path == "/v1/agents/catalog" {
+                return HTTPResponse(statusCode: 200, body: Data(#"{"adk_version":"2.0","builtin_tools":[]}"#.utf8))
+            }
+            if path == "/v1/agents/presets" {
+                return HTTPResponse(statusCode: 200, body: Data(#"[{"id":"knowledge_rag","name":"RAG","category":"rag","description":"d","template_type":"llm_assistant","parameters_schema":{}}]"#.utf8))
+            }
+            if path == "/v1/apps/me/blueprint" {
+                return HTTPResponse(statusCode: 200, body: Data(#"{"schema_version":"1.0","app_id":"a1","app_slug":"demo","app_name":"Demo","knowledge_bases":[],"tools":[],"agents":[],"routines":[]}"#.utf8))
+            }
+            if path == "/v1/apps/me/blueprint/apply" {
+                let body = #"{"schema_version":"1.0","dry_run":true,"valid":true,"summary":{"knowledge_bases_created":0,"knowledge_bases_updated":0,"knowledge_bases_unchanged":0,"tools_created":0,"tools_updated":0,"tools_unchanged":0,"agents_created":1,"agents_updated":0,"agents_unchanged":0,"routines_created":0,"routines_updated":0,"routines_unchanged":0,"documents_ingested":0},"knowledge_bases":[],"tools":[],"agents":[{"id":null,"key":"coach","action":"created","version":null,"published_version":null}],"routines":[],"agent_ids_by_slug":{},"warnings":[]}"#
+                return HTTPResponse(statusCode: 200, body: Data(body.utf8))
+            }
+            return HTTPResponse(statusCode: 404, body: Data("{}".utf8))
+        }
+
+        let client = SaasAgentClient(config: SaasAgentConfig(baseUrl: "http://test.local", token: "sk-app-test", transport: transport))
+        let catalog = try await client.apps.getAgentCatalog()
+        XCTAssertEqual(catalog["adk_version"], .string("2.0"))
+        let presets = try await client.apps.listAgentPresets()
+        XCTAssertEqual(presets.first?.id, "knowledge_rag")
+        let exported = try await client.apps.exportBlueprint()
+        XCTAssertEqual(exported["schema_version"], .string("1.0"))
+        let applied = try await client.apps.applyBlueprint(["dry_run": .bool(true)])
+        XCTAssertTrue(applied.valid)
+        XCTAssertTrue(applied.dryRun)
+        XCTAssertEqual(applied.summary.agentsCreated, 1)
+    }
 }

@@ -7,7 +7,9 @@ import com.saasagent.sdk.auth.TokenSession
 import com.saasagent.sdk.auth.TokenStore
 import com.saasagent.sdk.protocol.A2uiCatalogListResponse
 import com.saasagent.sdk.protocol.AdkSessionBinding
+import com.saasagent.sdk.protocol.AgentPresetSummary
 import com.saasagent.sdk.protocol.AguiSseFrame
+import com.saasagent.sdk.protocol.AppBlueprintApplyResponse
 import com.saasagent.sdk.protocol.AppInfo
 import com.saasagent.sdk.protocol.ArtifactDetail
 import com.saasagent.sdk.protocol.ArtifactVersionInfo
@@ -247,6 +249,16 @@ class SaasAgentClient(
 
         suspend fun getAgentCapabilities(agentId: String): JsonObject {
             return httpClient.getJson("/v1/agents/$agentId/agui/capabilities")
+        }
+
+        suspend fun getAgentCatalog(): JsonObject = httpClient.getJson("/v1/agents/catalog")
+
+        suspend fun listAgentPresets(): List<AgentPresetSummary> = httpClient.getJson("/v1/agents/presets")
+
+        suspend fun exportBlueprint(): JsonObject = httpClient.getJson("/v1/apps/me/blueprint")
+
+        suspend fun applyBlueprint(request: JsonObject): AppBlueprintApplyResponse {
+            return httpClient.postJson(path = "/v1/apps/me/blueprint/apply", body = request)
         }
 
         suspend fun listA2uiCatalogs(): A2uiCatalogListResponse = httpClient.getJson("/v1/a2ui/catalogs")

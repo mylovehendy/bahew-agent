@@ -211,6 +211,8 @@ val conversationId = conversation.id
 常用会话、模型目录、沙箱与记忆维护接口：
 - `sdk.users.issueMyToken(expiresInMinutes)` / `sdk.users.listMyUsageRecords(limit)`
 - `sdk.apps.listModels()`：获取模型 Provider 目录、默认值与 BYOK 限制
+- `sdk.apps.getAgentCatalog()` / `sdk.apps.listAgentPresets()`：获取 Agent 能力目录与内置蓝图预设
+- `sdk.apps.exportBlueprint()` / `sdk.apps.applyBlueprint(request)`（仅限 App 后端凭据）：导出或以声明式事务（支持 `dry_run`）一键幂等配置知识库、工具、Agent 与定时任务
 - `sdk.conversations.list()`：获取当前用户的历史会话列表
 - `sdk.conversations.getMessages(conversationId)`：进入已有会话时拉取用户态历史消息（不暴露 ADK 内部字段）
 - `sdk.conversations.getState(conversationId)`：获取会话状态（`user:` 作用域状态 + 上下文压缩摘要元数据）

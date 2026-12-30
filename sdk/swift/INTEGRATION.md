@@ -70,7 +70,7 @@ try await live.start()
 
 - `client.auth`: `refresh`, `logout`, `createWsTicket`
 - `client.users`: `getMyProfile`, `updateMyProfile`, `issueMyToken`, `getMyUsageSummary`, `listMyUsageRecords`, `getMyCredits`, `getMyCreditLedger`
-- `client.apps`: `getMyApp`, `listBoundAgents`, `listModels`, `getAgentCapabilities`, `listA2uiCatalogs`, `getA2uiCatalog`, `triggerAgent`
+- `client.apps`: `getMyApp`, `listBoundAgents`, `listModels`, `getAgentCapabilities`, `getAgentCatalog`, `listAgentPresets`, `exportBlueprint`, `applyBlueprint`, `listA2uiCatalogs`, `getA2uiCatalog`, `triggerAgent`
 - `client.conversations`: `create`, `list`, `get`, `update`, `delete`, `getMessages`, `getState`, `rotateSession`, `rewind`, `listAdkSessions`, `saveArtifact`, `listArtifacts`, `listArtifactVersions`, `getArtifact`, `deleteArtifact`
 - `client.runs`: `create`, `list`, `get`, `getEventsHistory`, `getSteps`, `cancel`, `resume`, `streamEventsRaw`, `sendMessageAndStream`, `streamWithReconnect`, `followRunChain`, `resumeAndStream`, `observeUiState`, `reconcilePending`
 - `client.files`: `upload`, `list`, `getMetadata`, `downloadBytes`, `delete`

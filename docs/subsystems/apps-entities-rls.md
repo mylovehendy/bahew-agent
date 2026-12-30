@@ -8,6 +8,7 @@
   - 终端用户自助接口（`GET /v1/users/me`、`PATCH /v1/users/me`、`POST /v1/users/me/token`、`GET /v1/users/me/usage`、`GET /v1/users/me/usage/records`）。
   - 应用级用户生命周期管理（`POST /v1/apps/users`、`GET /v1/apps/users`、`GET /v1/apps/users/{user_id}`、`PATCH /v1/apps/users/{user_id}`、`DELETE /v1/apps/users/{user_id}`、`POST /v1/apps/users/{user_id}/token`、`POST /v1/apps/users/exchange-token`）。
   - 应用 API Key 生命周期管理（`POST /v1/apps/api-keys`、`GET /v1/apps/api-keys`、`DELETE /v1/apps/api-keys/{key_id}`、`POST /v1/apps/api-keys/{key_id}/rotate`）。
+  - 声明式应用蓝图导出与事务幂等应用（[`blueprints.py`](../../src/saas_agent/api_gateway/routers/blueprints.py)：`GET /v1/apps/me/blueprint`、`POST /v1/apps/me/blueprint/apply`），仅允许受信任 App 后端凭据（`require_app_client` + `agents:read` / `agents:write`）调用，严禁终端用户 JWT 与代理请求头；在单 PostgreSQL 事务（RLS 隔离）内统一校验并按幂等键 upsert 知识库（含内联文档与 `ref:` 别名解析）、工具（复用 `_validate_tool_config` SSRF/OpenAPI/Skill/Builtin 校验）、多 Agent 编排（复用 `resolve_agent_preset` / `validate_agent_config_payload` / `resolve_app_default_model`，支持软删除 slug 复活与自动发布）与定时任务 Routine（支持 `dry_run: true` 零写入预检）。
   - 数据库引擎级 PostgreSQL Row-Level Security（RLS）策略强制隔离。
 - **不负责**：
   - 请求级身份解析与配额计数（见 [API 网关、认证、限流与配额](api-gateway-auth-quotas.md)）。

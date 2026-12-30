@@ -533,3 +533,87 @@ async def test_billing_error_codes_and_developer_wallet_methods() -> None:
     assert app_body["initial_balance_micros"] == 2_000_000
     assert app_body["enforce_balance"] is False
     assert app_body["max_concurrent_runs"] == 5
+
+
+@pytest.mark.asyncio
+async def test_agent_catalog_presets_blueprint_and_agents_namespace() -> None:
+    calls: list[tuple[str, str, str | None]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body_text = request.content.decode("utf-8") if request.content else None
+        calls.append((request.method, request.url.path, body_text))
+        path = request.url.path
+        if path == "/v1/agents/catalog":
+            return httpx.Response(200, json={"adk_version": "2.0", "builtin_tools": []})
+        if path == "/v1/agents/presets":
+            return httpx.Response(200, json=[{"id": "knowledge_rag", "name": "RAG", "category": "rag", "description": "d", "template_type": "llm_assistant", "parameters_schema": {}}])
+        if path == "/v1/apps/me/blueprint":
+            return httpx.Response(200, json={"schema_version": "1.0", "app_id": "a1", "app_slug": "demo", "app_name": "Demo", "knowledge_bases": [], "tools": [], "agents": [], "routines": []})
+        if path == "/v1/apps/me/blueprint/apply":
+            return httpx.Response(
+                200,
+                json={
+                    "schema_version": "1.0",
+                    "dry_run": True,
+                    "valid": True,
+                    "summary": {"agents_created": 1},
+                    "knowledge_bases": [],
+                    "tools": [],
+                    "agents": [{"id": None, "key": "coach", "action": "created"}],
+                    "routines": [],
+                    "agent_ids_by_slug": {},
+                    "warnings": [],
+                },
+            )
+        if path == "/v1/agents" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/v1/agents" and request.method == "POST":
+            return httpx.Response(201, json={"id": "ag-1", "slug": "coach"})
+        if path == "/v1/agents/ag-1" and request.method == "GET":
+            return httpx.Response(200, json={"id": "ag-1", "slug": "coach"})
+        if path == "/v1/agents/ag-1" and request.method == "PATCH":
+            return httpx.Response(200, json={"id": "ag-1", "version": 2})
+        if path == "/v1/agents/ag-1" and request.method == "DELETE":
+            return httpx.Response(204)
+        if path == "/v1/agents/ag-1/publish":
+            return httpx.Response(200, json={"version": 2})
+        if path == "/v1/agents/ag-1/versions":
+            return httpx.Response(200, json=[{"version": 2}])
+        if path == "/v1/agents/ag-1/capabilities":
+            return httpx.Response(200, json={"agent_id": "ag-1"})
+        if path == "/v1/agents/ag-1/evaluate":
+            return httpx.Response(200, json={"eval_set_id": "s1"})
+        if path == "/v1/agents/ag-1/optimize":
+            return httpx.Response(200, json={"optimizer_type": "grid_search"})
+        return httpx.Response(404)
+
+    async with SaasAgentAsyncClient(
+        "http://test.local",
+        token="sk-app-test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        assert (await client.apps.get_agent_catalog())["adk_version"] == "2.0"
+        assert (await client.apps.list_agent_presets())[0]["id"] == "knowledge_rag"
+        assert (await client.apps.export_blueprint())["schema_version"] == "1.0"
+        res = await client.apps.apply_blueprint({"dry_run": True, "agents": [{"slug": "coach", "name": "Coach"}]})
+        assert res["valid"] is True and res["dry_run"] is True
+
+        assert await client.agents.list() == []
+        assert (await client.agents.create({"slug": "coach", "name": "Coach"}))["id"] == "ag-1"
+        assert (await client.agents.get("ag-1"))["slug"] == "coach"
+        assert (await client.agents.update("ag-1", {"name": "Coach v2"}))["version"] == 2
+        assert (await client.agents.publish("ag-1"))["version"] == 2
+        assert len(await client.agents.list_versions("ag-1")) == 1
+        assert (await client.agents.list_presets())[0]["id"] == "knowledge_rag"
+        assert (await client.agents.get_catalog())["adk_version"] == "2.0"
+        assert (await client.agents.get_capabilities("ag-1"))["agent_id"] == "ag-1"
+        assert (await client.agents.evaluate("ag-1", {"cases": []}))["eval_set_id"] == "s1"
+        assert (await client.agents.optimize("ag-1", {"cases": []}))["optimizer_type"] == "grid_search"
+        await client.agents.delete("ag-1")
+
+    seen = {(m, p) for m, p, _ in calls}
+    assert ("GET", "/v1/agents/catalog") in seen
+    assert ("GET", "/v1/agents/presets") in seen
+    assert ("GET", "/v1/apps/me/blueprint") in seen
+    assert ("POST", "/v1/apps/me/blueprint/apply") in seen
+    assert ("DELETE", "/v1/agents/ag-1") in seen

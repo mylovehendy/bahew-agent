@@ -795,3 +795,72 @@ export interface SandboxAuditLog {
   details: JsonObject;
   created_at: string;
 }
+
+// --- Agent Catalog & Declarative App Blueprints ---
+
+export interface AgentPresetSummary {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  template_type: string;
+  parameters_schema: JsonObject;
+}
+
+export interface AppBlueprintExport {
+  schema_version: string;
+  app_id: string;
+  app_slug: string;
+  app_name: string;
+  knowledge_bases: JsonObject[];
+  tools: JsonObject[];
+  agents: JsonObject[];
+  routines: JsonObject[];
+}
+
+export interface AppBlueprintApplyRequest {
+  schema_version?: "1.0";
+  dry_run?: boolean;
+  publish_agents?: boolean;
+  knowledge_bases?: JsonObject[];
+  tools?: JsonObject[];
+  agents?: JsonObject[];
+  routines?: JsonObject[];
+}
+
+export interface BlueprintApplySummary {
+  knowledge_bases_created: number;
+  knowledge_bases_updated: number;
+  knowledge_bases_unchanged: number;
+  tools_created: number;
+  tools_updated: number;
+  tools_unchanged: number;
+  agents_created: number;
+  agents_updated: number;
+  agents_unchanged: number;
+  routines_created: number;
+  routines_updated: number;
+  routines_unchanged: number;
+  documents_ingested: number;
+}
+
+export interface BlueprintItemResult {
+  id?: string | null;
+  key: string;
+  action: "created" | "updated" | "unchanged";
+  version?: number | null;
+  published_version?: number | null;
+}
+
+export interface AppBlueprintApplyResponse {
+  schema_version: string;
+  dry_run: boolean;
+  valid: boolean;
+  summary: BlueprintApplySummary;
+  knowledge_bases: BlueprintItemResult[];
+  tools: BlueprintItemResult[];
+  agents: BlueprintItemResult[];
+  routines: BlueprintItemResult[];
+  agent_ids_by_slug: Record<string, string>;
+  warnings: string[];
+}

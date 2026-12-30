@@ -56,24 +56,44 @@
 
 ## 二、用 AI 编程工具一键接入（`llms.txt`）
 
-将下方提示词直接复制发送给 Claude Code、Cursor、Codex、Windsurf、Antigravity 等 AI 编程工具，工具会自动读取 [`https://docs.bahew.com/llms.txt`](https://docs.bahew.com/llms.txt) 并完成端到端接入（切勿在对话框中粘贴真实 `sk-app-*`，仅通过环境变量名引用）：
+将下方提示词直接复制发送给 Claude Code、Cursor、Codex、Windsurf、Antigravity 等 AI 编程工具，工具会自动读取 [`https://docs.bahew.com/llms.txt`](https://docs.bahew.com/llms.txt) 并完成从账号/App 预检、Agent 编排到端到端接入（切勿将真实密钥或密码提交到 Git 或写入客户端代码）：
 
 ```text
-请先阅读 https://docs.bahew.com/llms.txt，并按需抓取相关文档（重点阅读 Architecture & business boundary、Authentication、SDK overview & integration flow、Runs & streaming 以及与当前项目技术栈对应的 SDK 指南），帮我在当前项目中完整接入 Bahew Agent（https://agent.bahew.com）。
+请先阅读 https://docs.bahew.com/llms.txt，并按需抓取相关文档（重点阅读 Architecture & business boundary、Agents & orchestration、Authentication、SDK overview & integration flow、Runs & streaming 以及与当前项目技术栈对应的 SDK 指南），帮我在当前项目中完成 Bahew Agent（https://agent.bahew.com）从账号/App 初始化、Agent 设计编排到前后端串接的一键接入。
 
-接入要求：
-1. 严格遵守业务边界：保留当前项目自有后端的注册登录、核心业务接口与支付流程；不要让终端用户调用 /v1/platform/auth/*；严禁在前端/客户端代码包中暴露 sk-app-* 或 X-Platform-Admin-Key。
-2. 检查当前仓库已有的认证与用户模型，在自有后端新增一个受登录态保护的换票接口，使用环境变量 BAHEW_APP_API_KEY 调用 POST https://agent.bahew.com/v1/apps/users/exchange-token，传入稳定的用户标识 external_sub，并返回 access_token、refresh_token 与 expires_in。
-3. 从自托管地址 https://agent.bahew.com/downloads/sdk/ 安装与当前项目匹配的官方 SDK（不要猜测公共 npm/PyPI/Maven 包名）。
-4. 搭好完整的 Agent 对话与流式交互流程：
+第零阶段 — 环境与凭据预检（在调用任何需鉴权接口之前先执行）：
+0. 先检查当前仓库的后端 .env（以及系统环境变量）中是否已配置 BAHEW_APP_API_KEY（可选 BAHEW_BASE_URL，默认 https://agent.bahew.com），且确认 .env 已被 .gitignore 忽略。未检测到有效凭据前，不要直接调用 /v1/models、/v1/agents/catalog 等需鉴权接口触发 401。
+   - 若已存在 BAHEW_APP_API_KEY：先调用 GET https://agent.bahew.com/v1/apps/me 验证可用性，通过后直接进入第一阶段。
+   - 若缺失：先调用公开接口 GET https://agent.bahew.com/v1/platform/auth/config 检查 turnstile_enabled，再暂停让我选择：
+     * 方式 A（推荐 · 控制台）：引导我前往 https://agent.bahew.com/admin/ 注册/登录开发者账号、创建 App，将一次性返回的 sk-app-* 写入自有后端 .env 的 BAHEW_APP_API_KEY 后回复继续。
+     * 方式 B（AI 自动通过 API 初始化）：我提供开发者邮箱与密码（或若未注册且 turnstile_enabled == false，另提供显示名），自动调用 POST /v1/platform/auth/{login|register} → POST /v1/apps（若复用已有 App 则用 POST /v1/apps/api-keys 签发 Key），写入后端 .env 的 BAHEW_APP_API_KEY，提醒我清理临时密码后自动继续（若 turnstile_enabled == true 且未注册，先提示我在浏览器完成人机验证）。
+
+第一阶段 — Agent 架构设计、提示词/工具/功能配置、多 Agent 编排与一键同步：
+1. 读取当前仓库的业务领域、核心用户流程与已有后端接口/文档，先使用自有后端 .env 中的 BAHEW_APP_API_KEY 调用实时发现接口（严禁将真实 sk-app-* 粘贴进对话框或客户端代码）：
+   - GET https://agent.bahew.com/v1/models
+   - GET https://agent.bahew.com/v1/agents/catalog
+   - GET https://agent.bahew.com/v1/agents/presets
+   - GET https://agent.bahew.com/v1/tools/skills/builtin
+   - GET https://agent.bahew.com/v1/apps/me/blueprint
+2. 基于业务需求和实时目录，明确设计方案：
+   - 需要创建几个 Agent（单 Agent 通用助手，还是协调器 + 专职 sub_agents / graph_workflow / 多个可独立调用的 published Agents）。
+   - 每个 Agent 的 slug、职责、system_instruction 提示词、模型/temperature 与编排模式（single_agent / sub_agents_tree / workflow_pipeline / registered_agent_delegation / dynamic_subagents）。
+   - 需要启用的内置工具（enabled_tools）、需注册的自有业务 OpenAPI/MCP/Skill 工具（通过 config.registered_tool_slugs 挂载，严禁写成 registered_tool_ids）、知识库与种子文档、长期记忆、A2UI/Live 语音、上下文压缩、护栏插件与回调、HITL 确认以及可选 Cron Routine。
+3. 在仓库生成可版本控制的声明式蓝图文件（如 bahew.blueprint.json）与幂等同步脚本，调用 POST https://agent.bahew.com/v1/apps/me/blueprint/apply：先传 dry_run: true 校验通过（检查 warnings），再正式执行 apply 并自动发布，将返回的 agent_ids_by_slug 写入配置/文档。
+
+第二阶段 — 业务后端换票、官方 SDK 安装与客户端交互串接：
+4. 严格遵守业务边界：保留当前项目自有后端的注册登录、核心业务接口与支付流程；不要让终端用户调用 /v1/platform/auth/*；严禁在前端/客户端代码包中暴露 sk-app-* 或 X-Platform-Admin-Key。
+5. 在自有后端新增受登录态保护的换票接口，使用 BAHEW_APP_API_KEY 调用 POST https://agent.bahew.com/v1/apps/users/exchange-token，传入稳定的用户标识 external_sub，并返回 access_token、refresh_token 与 expires_in。
+6. 从自托管地址 https://agent.bahew.com/downloads/sdk/ 安装与当前项目匹配的官方 SDK（不要猜测公共 npm/PyPI/Maven 包名）。
+7. 搭好完整的 Agent 对话与流式交互流程（若创建了多个面向用户的 Agent，接入路由/切换）：
    - 支持列出、创建与加载 Conversation（底层 ADK Session 轮换时保持 conversation_id 不变）。
    - 发送消息时使用 Idempotency-Key 幂等创建 Run。
    - 通过 AguiEventReducer 消费 AG-UI 1.0 SSE/WebSocket 事件（文本增量、思考步骤、工具调用与状态变化）。
    - 启用单飞自动刷新 Token、after_seq 断线重连以及刷新/重启后的检查点恢复。
    - 支持取消 Run 与 HITL 人工审批暂停/恢复。
    - 正确区分 HTTP 402 错误码：USER_CREDITS_INSUFFICIENT 才提示终端用户充值/获取积分；DEVELOPER_WALLET_EXHAUSTED、APP_WALLET_EXHAUSTED、APP_BUDGET_EXCEEDED、TRIAL_MODEL_RESTRICTED、TRIAL_MEDIA_RESTRICTED 属于服务侧错误，不要误导终端用户付费。
-5. 在 .env.example 中添加安全占位符（BAHEW_BASE_URL=https://agent.bahew.com、BAHEW_APP_API_KEY=、BAHEW_AGENT_ID=），不要硬编码任何真实密钥。
-6. 补充涵盖换票、流式事件归约与 402 错误处理的测试，运行项目测试和类型检查，最后总结改动的文件与需要我手动完成的环境变量/后台配置步骤。
+8. 在 .env.example 中添加安全占位符（BAHEW_BASE_URL=https://agent.bahew.com、BAHEW_APP_API_KEY=、BAHEW_AGENT_ID=），不要硬编码任何真实密钥。
+9. 补充涵盖换票、流式事件归约、402 错误处理以及蓝图校验的测试，运行项目测试和类型检查，最后汇报 Agent 编排清单、改动文件与仍需我手动完成的环境变量/后台配置。
 ```
 
 更多按端提示词（Web/TypeScript、Android、iOS/Swift、Python 后端）与增量扩展提示词（OpenAPI Tool / MCP、Live BIDI 语音、A2UI、媒体积分、RAG）见：[用 AI 编程工具一键接入](https://docs.bahew.com/zh/build-with-ai) · 全量单文件版：[`llms-full.txt`](https://docs.bahew.com/llms-full.txt)。
@@ -293,6 +313,7 @@ src/saas_agent/
 │   ├── artifact_service.py       # PostgresArtifactService (原生 ADK BaseArtifactService)
 │   ├── credential_service.py     # PostgresCredentialService (原生 ADK BaseCredentialService + Fernet)
 │   ├── agent_spec.py             # AgentNodeSpec 统一配置模型与递归树校验
+│   ├── catalog.py                # 单一事实来源的 Agent 能力目录 (模板/工具/插件/回调/编排/Schema)
 │   ├── a2ui_service.py           # A2UI (Agent-to-UI) 跨端通用 Catalog、Schema 校验与协议适配
 │   ├── a2ui_staging.py           # A2UI Staged Widgets 注册表、单点去重 Flush 与伴随文本契约
 │   ├── delegation.py             # 动态多 Agent 委派调度内核 (DelegationCoordinator, spawn_subagent, 后台子代理 Fleet, call_registered_agent)
@@ -360,8 +381,9 @@ src/saas_agent/
         ├── platform_auth.py      # /v1/platform/auth/* (开发者注册/登录/刷新/退出/邮箱验证/密码重置)
         ├── platform_gateways.py  # /v1/platform/admin/gateways (超管内置网关直配与连通性探测)
         ├── apps.py               # /v1/apps (多App CRUD), /v1/apps/users, /v1/apps/api-keys
+        ├── blueprints.py         # /v1/apps/me/blueprint (声明式蓝图导出与事务幂等 apply)
         ├── users.py              # /v1/users/me*, /v1/auth/refresh, /v1/auth/logout
-        ├── agents.py             # /v1/agents, /publish, /versions, /capabilities, /agent-card, /a2a, /evaluate, /optimize
+        ├── agents.py             # /v1/agents, /presets, /catalog, /publish, /versions, /capabilities, /agent-card, /a2a, /evaluate, /optimize
         ├── tools.py              # /v1/tools (Tool/MCP 注册表与权限控制)
         ├── sandboxes.py          # /v1/sandboxes (沙箱列表/详情/续期/关闭/命令审计查询)
         ├── conversations.py      # /v1/conversations, /messages, /rotate-session, /adk-sessions, /state, /rewind, /artifacts

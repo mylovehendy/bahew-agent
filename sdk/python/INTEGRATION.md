@@ -63,7 +63,8 @@ async with SaasAgentAsyncClient(base_url, token=jwt, checkpoint_store=store) as 
 
 - `client.auth`: `refresh`, `logout`, `create_ws_ticket`
 - `client.users`: `get_my_profile`, `update_my_profile`, `issue_my_token`, `get_my_usage_summary`, `list_my_usage_records`, `get_my_credits`, `get_my_credit_ledger`
-- `client.apps`: `get_my_app`, `list_bound_agents`, `list_models`, `get_agent_capabilities`, `list_a2ui_catalogs`, `get_a2ui_catalog`, `trigger_agent`, plus `create_user`, `list_users`, `exchange_user_token`, `create_api_key`, `rotate_api_key`, `topup_user_credits` (supports `reference_id` / `deduct_from_app_wallet`), etc.
+- `client.apps`: `get_my_app`, `list_bound_agents`, `list_models`, `get_agent_capabilities`, `get_agent_catalog`, `list_agent_presets`, `export_blueprint`, `apply_blueprint`, `list_a2ui_catalogs`, `get_a2ui_catalog`, `trigger_agent`, plus `create_user`, `list_users`, `exchange_user_token`, `create_api_key`, `rotate_api_key`, `topup_user_credits` (supports `reference_id` / `deduct_from_app_wallet`), etc.
+- `client.agents`: `list`, `get`, `create`, `update`, `delete`, `publish`, `list_versions`, `list_presets`, `get_catalog`, `get_capabilities`, `evaluate`, `optimize`
 - `client.conversations`: `create`, `list`, `get`, `update`, `delete`, `get_messages`, `get_state`, `rotate_session`, `rewind`, `list_adk_sessions`, `save_artifact`, `list_artifacts`, `list_artifact_versions`, `get_artifact`, `delete_artifact`
 - `client.runs`: `create`, `list`, `get`, `get_events_history`, `get_steps`, `cancel`, `resume`, `stream_events_raw`, `send_message_and_stream`, `stream_with_reconnect`, `follow_run_chain`, `resume_and_stream` (supports `status`), `observe_ui_state`, `reconcile_pending`
 - `client.files`: `upload`, `list` (supports `user_id`), `get_metadata`, `download_bytes`, `delete`

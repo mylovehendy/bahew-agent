@@ -138,6 +138,8 @@ const conversation = await sdk.conversations.create({
 常用会话、模型目录、沙箱与记忆接口：
 - `sdk.users.issueMyToken(expiresInMinutes?)` / `listMyUsageRecords(limit?)`
 - `sdk.apps.listModels()`：获取模型 Provider 目录、默认值与 BYOK 限制
+- `sdk.apps.getAgentCatalog()` / `sdk.apps.listAgentPresets()`：获取 Agent 能力目录（模板、内置工具、插件、回调、编排模式与配置 Schema）与内置蓝图预设
+- `sdk.apps.exportBlueprint()` / `sdk.apps.applyBlueprint(request)`（仅限 App 后端凭据）：导出或以声明式事务（支持 `dry_run: true`）一键幂等创建/更新知识库、工具、多 Agent 编排与定时任务
 - `sdk.conversations.list()` / `get(id)` / `update(id, ...)` / `delete(id)`
 - `sdk.conversations.getMessages(conversationId)`：获取用户态历史消息
 - `sdk.conversations.getState(conversationId)`：获取 `user:` 状态与上下文压缩摘要

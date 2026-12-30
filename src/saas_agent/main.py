@@ -21,6 +21,7 @@ from saas_agent.api_gateway.routers import (
     agui,
     apps,
     billing,
+    blueprints,
     conversations,
     credentials,
     dashboard,
@@ -564,6 +565,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.include_router(platform_auth.admin_router)
     app.include_router(platform_gateways.router)
     app.include_router(apps.router)
+    app.include_router(blueprints.router)
     app.include_router(users.router)
     app.include_router(users.auth_router)
     app.include_router(agents.router)

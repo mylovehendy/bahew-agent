@@ -55,24 +55,42 @@
 
 ## Build with AI Coding Agents (`llms.txt`)
 
-Paste the prompt below into Claude Code, Cursor, Codex, Windsurf, or Antigravity so it reads [`https://docs.bahew.com/llms.txt`](https://docs.bahew.com/llms.txt) and wires up the full integration (never paste real `sk-app-*` keys into AI chats — reference environment variable names only):
+Paste the prompt below into Claude Code, Cursor, Codex, Windsurf, or Antigravity so it reads [`https://docs.bahew.com/llms.txt`](https://docs.bahew.com/llms.txt) and handles everything from account/App pre-flight and Agent orchestration to full SDK integration (never commit real secrets or passwords to Git or client bundles):
 
 ```text
-Read https://docs.bahew.com/llms.txt first, then follow the relevant guides—especially Architecture & business boundary, Authentication, SDK overview & integration flow, Runs & streaming, and the SDK guide matching this repository's stack—to integrate Bahew Agent (https://agent.bahew.com) end to end.
+Read https://docs.bahew.com/llms.txt first, then follow the relevant guides—especially Architecture & business boundary, Agents & orchestration, Authentication, SDK overview & integration flow, Runs & streaming, and the SDK guide matching this repository's stack—to integrate Bahew Agent (https://agent.bahew.com) end to end.
 
-Requirements:
-1. Respect the business boundary: keep existing user registration/login, core business APIs, and payments in this project's own backend. Never call /v1/platform/auth/* for end users, and never expose sk-app-* keys or X-Platform-Admin-Key in client bundles.
-2. Inspect this repository's existing auth/user model and add a backend token-exchange endpoint that calls POST https://agent.bahew.com/v1/apps/users/exchange-token using process.env/os.environ BAHEW_APP_API_KEY and the authenticated user's stable external_sub, returning access_token, refresh_token, and expires_in.
-3. Install the official self-hosted SDK from https://agent.bahew.com/downloads/sdk/ matching this project (never guess public npm/PyPI/Maven packages).
-4. Build the full Agent chat and streaming flow:
+Phase 0 — Environment & credential pre-flight (run BEFORE any authenticated API calls):
+0. First inspect the repo's backend .env and process env vars for BAHEW_APP_API_KEY (and optional BAHEW_BASE_URL, default https://agent.bahew.com), and make sure .env is in .gitignore. Do NOT call authenticated endpoints like /v1/models or /v1/agents/catalog before confirming a key exists (avoid blind 401 probes).
+   - If BAHEW_APP_API_KEY is present: verify it with GET https://agent.bahew.com/v1/apps/me and proceed directly to Phase 1.
+   - If .env or BAHEW_APP_API_KEY is missing: call public GET https://agent.bahew.com/v1/platform/auth/config to check `turnstile_enabled`, then pause and offer me two clear options:
+     * Option A (Recommended — Console): Direct me to https://agent.bahew.com/admin/ to register/sign in as a developer, create an App, put the one-time sk-app-* App API key into the backend .env as BAHEW_APP_API_KEY, and reply to continue.
+     * Option B (Auto-bootstrap via API): Ask for my developer email + password (plus display name if registering and turnstile_enabled == false), call POST /v1/platform/auth/{login|register} -> POST /v1/apps (or POST /v1/apps/api-keys for an existing App), save BAHEW_APP_API_KEY into the gitignored backend .env (remind me to clear temporary password vars), and continue automatically (if turnstile_enabled == true and unregistered, ask me to finish human verification in the browser at https://agent.bahew.com/admin/ first).
+
+Phase 1 — Agent design, prompts, tools, capabilities, orchestration & blueprint apply:
+1. Inspect this repository's business domain, user flows, and existing backend endpoints/data models.
+2. Using BAHEW_APP_API_KEY from the backend .env (never print real sk-app-* keys in chat or client code), call:
+   - GET https://agent.bahew.com/v1/models
+   - GET https://agent.bahew.com/v1/agents/catalog
+   - GET https://agent.bahew.com/v1/agents/presets
+   - GET https://agent.bahew.com/v1/tools/skills/builtin
+   - GET https://agent.bahew.com/v1/apps/me/blueprint
+3. Design the right Agent architecture (how many Agents, slugs, system_instruction prompts, models, orchestration pattern, builtin + registered OpenAPI/MCP/Skill tools via config.registered_tool_slugs, KBs & seed docs, memory, A2UI/Live, compaction, plugins, callbacks, HITL, and routines). Never add transfer_to_agent to enabled_tools when config.sub_agents is non-empty.
+4. Write a version-controlled bahew.blueprint.json plus an idempotent sync script calling POST https://agent.bahew.com/v1/apps/me/blueprint/apply: run `dry_run: true` first, then `dry_run: false` with `publish_agents: true`, and persist the returned `agent_ids_by_slug`.
+
+Phase 2 — Token exchange, official SDK setup & client streaming integration:
+5. Respect the business boundary: keep existing user registration/login, core business APIs, and payments in this project's own backend. Never call /v1/platform/auth/* for end users, and never expose sk-app-* keys or X-Platform-Admin-Key in client bundles.
+6. Add a backend token-exchange endpoint that calls POST https://agent.bahew.com/v1/apps/users/exchange-token using BAHEW_APP_API_KEY and the authenticated user's stable external_sub, returning access_token, refresh_token, and expires_in.
+7. Install the official self-hosted SDK from https://agent.bahew.com/downloads/sdk/ matching this project (never guess public npm/PyPI/Maven packages).
+8. Build the full Agent chat and streaming flow (adding Agent routing/switching UI if multiple user-facing Agents were created):
    - List, create, and load Conversations (keep conversation_id stable across ADK Session rotations).
    - Send messages with idempotent Run creation (Idempotency-Key).
    - Consume AG-UI 1.0 SSE/WebSocket events through AguiEventReducer (text deltas, thinking steps, tool calls, and status transitions).
    - Enable automatic single-flight refresh-token rotation, after_seq reconnection, and checkpoint recovery on reload/process restart.
    - Support Run cancel and HITL approval pause/resume.
    - Handle HTTP 402 errors clearly: distinguish USER_CREDITS_INSUFFICIENT (prompt the end user to earn/buy credits) from DEVELOPER_WALLET_EXHAUSTED, APP_WALLET_EXHAUSTED, APP_BUDGET_EXCEEDED, TRIAL_MODEL_RESTRICTED, and TRIAL_MEDIA_RESTRICTED (service-side errors—do not prompt end users to pay).
-5. Add safe placeholders to .env.example (BAHEW_BASE_URL=https://agent.bahew.com, BAHEW_APP_API_KEY=, BAHEW_AGENT_ID=) without hardcoding secrets.
-6. Add unit/integration tests covering token exchange, streaming event reduction, and 402 error handling, then run the project's tests and type checks and summarize all changed files and any manual setup steps left for me.
+9. Add safe placeholders to .env.example (BAHEW_BASE_URL=https://agent.bahew.com, BAHEW_APP_API_KEY=, BAHEW_AGENT_ID=) without hardcoding secrets.
+10. Add unit/integration tests covering token exchange, streaming event reduction, 402 error handling, and blueprint validation, run tests/type checks, and summarize the provisioned Agent topology, changed files, and remaining manual setup steps.
 ```
 
 Platform-specific prompts (Web/TypeScript, Android, iOS/Swift, Python backend) and incremental add-on prompts live in [Build with AI coding agents](https://docs.bahew.com/build-with-ai) · Full single-file dump: [`llms-full.txt`](https://docs.bahew.com/llms-full.txt).

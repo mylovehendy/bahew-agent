@@ -244,6 +244,22 @@ public struct AppsAPI: Sendable {
         try await http.getJSON("/v1/agents/\(agentId)/agui/capabilities")
     }
 
+    public func getAgentCatalog() async throws -> JSONObject {
+        try await http.getJSON("/v1/agents/catalog")
+    }
+
+    public func listAgentPresets() async throws -> [AgentPresetSummary] {
+        try await http.getJSON("/v1/agents/presets")
+    }
+
+    public func exportBlueprint() async throws -> JSONObject {
+        try await http.getJSON("/v1/apps/me/blueprint")
+    }
+
+    public func applyBlueprint(_ request: JSONObject) async throws -> AppBlueprintApplyResponse {
+        try await http.postJSON("/v1/apps/me/blueprint/apply", body: request)
+    }
+
     public func listA2uiCatalogs() async throws -> A2uiCatalogListResponse {
         try await http.getJSON("/v1/a2ui/catalogs")
     }

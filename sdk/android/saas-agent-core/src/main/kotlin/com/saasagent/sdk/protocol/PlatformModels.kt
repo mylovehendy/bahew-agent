@@ -1191,3 +1191,75 @@ data class SandboxAuditLog(
     @SerialName("created_at")
     val createdAt: String,
 )
+
+// --- Agent Catalog & Declarative App Blueprints ---
+
+@Serializable
+data class AgentPresetSummary(
+    val id: String,
+    val name: String,
+    val category: String,
+    val description: String,
+    @SerialName("template_type")
+    val templateType: String,
+    @SerialName("parameters_schema")
+    val parametersSchema: JsonObject = JsonObject(emptyMap()),
+)
+
+@Serializable
+data class BlueprintApplySummary(
+    @SerialName("knowledge_bases_created")
+    val knowledgeBasesCreated: Int = 0,
+    @SerialName("knowledge_bases_updated")
+    val knowledgeBasesUpdated: Int = 0,
+    @SerialName("knowledge_bases_unchanged")
+    val knowledgeBasesUnchanged: Int = 0,
+    @SerialName("tools_created")
+    val toolsCreated: Int = 0,
+    @SerialName("tools_updated")
+    val toolsUpdated: Int = 0,
+    @SerialName("tools_unchanged")
+    val toolsUnchanged: Int = 0,
+    @SerialName("agents_created")
+    val agentsCreated: Int = 0,
+    @SerialName("agents_updated")
+    val agentsUpdated: Int = 0,
+    @SerialName("agents_unchanged")
+    val agentsUnchanged: Int = 0,
+    @SerialName("routines_created")
+    val routinesCreated: Int = 0,
+    @SerialName("routines_updated")
+    val routinesUpdated: Int = 0,
+    @SerialName("routines_unchanged")
+    val routinesUnchanged: Int = 0,
+    @SerialName("documents_ingested")
+    val documentsIngested: Int = 0,
+)
+
+@Serializable
+data class BlueprintItemResult(
+    val id: String? = null,
+    val key: String,
+    val action: String,
+    val version: Int? = null,
+    @SerialName("published_version")
+    val publishedVersion: Int? = null,
+)
+
+@Serializable
+data class AppBlueprintApplyResponse(
+    @SerialName("schema_version")
+    val schemaVersion: String = "1.0",
+    @SerialName("dry_run")
+    val dryRun: Boolean = false,
+    val valid: Boolean = true,
+    val summary: BlueprintApplySummary = BlueprintApplySummary(),
+    @SerialName("knowledge_bases")
+    val knowledgeBases: List<BlueprintItemResult> = emptyList(),
+    val tools: List<BlueprintItemResult> = emptyList(),
+    val agents: List<BlueprintItemResult> = emptyList(),
+    val routines: List<BlueprintItemResult> = emptyList(),
+    @SerialName("agent_ids_by_slug")
+    val agentIdsBySlug: Map<String, String> = emptyMap(),
+    val warnings: List<String> = emptyList(),
+)

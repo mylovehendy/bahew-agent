@@ -1633,3 +1633,86 @@ public struct SandboxAuditLog: Codable, Sendable, Equatable {
         case createdAt = "created_at"
     }
 }
+
+// MARK: - Agent Catalog & Declarative App Blueprints
+
+public struct AgentPresetSummary: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let category: String
+    public let description: String
+    public let templateType: String
+    public let parametersSchema: JSONObject
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, category, description
+        case templateType = "template_type"
+        case parametersSchema = "parameters_schema"
+    }
+}
+
+public struct BlueprintApplySummary: Codable, Sendable, Equatable {
+    public let knowledgeBasesCreated: Int
+    public let knowledgeBasesUpdated: Int
+    public let knowledgeBasesUnchanged: Int
+    public let toolsCreated: Int
+    public let toolsUpdated: Int
+    public let toolsUnchanged: Int
+    public let agentsCreated: Int
+    public let agentsUpdated: Int
+    public let agentsUnchanged: Int
+    public let routinesCreated: Int
+    public let routinesUpdated: Int
+    public let routinesUnchanged: Int
+    public let documentsIngested: Int
+
+    enum CodingKeys: String, CodingKey {
+        case knowledgeBasesCreated = "knowledge_bases_created"
+        case knowledgeBasesUpdated = "knowledge_bases_updated"
+        case knowledgeBasesUnchanged = "knowledge_bases_unchanged"
+        case toolsCreated = "tools_created"
+        case toolsUpdated = "tools_updated"
+        case toolsUnchanged = "tools_unchanged"
+        case agentsCreated = "agents_created"
+        case agentsUpdated = "agents_updated"
+        case agentsUnchanged = "agents_unchanged"
+        case routinesCreated = "routines_created"
+        case routinesUpdated = "routines_updated"
+        case routinesUnchanged = "routines_unchanged"
+        case documentsIngested = "documents_ingested"
+    }
+}
+
+public struct BlueprintItemResult: Codable, Sendable, Equatable {
+    public let id: String?
+    public let key: String
+    public let action: String
+    public let version: Int?
+    public let publishedVersion: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, key, action, version
+        case publishedVersion = "published_version"
+    }
+}
+
+public struct AppBlueprintApplyResponse: Codable, Sendable, Equatable {
+    public let schemaVersion: String
+    public let dryRun: Bool
+    public let valid: Bool
+    public let summary: BlueprintApplySummary
+    public let knowledgeBases: [BlueprintItemResult]
+    public let tools: [BlueprintItemResult]
+    public let agents: [BlueprintItemResult]
+    public let routines: [BlueprintItemResult]
+    public let agentIdsBySlug: [String: String]
+    public let warnings: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case valid, summary, tools, agents, routines, warnings
+        case schemaVersion = "schema_version"
+        case dryRun = "dry_run"
+        case knowledgeBases = "knowledge_bases"
+        case agentIdsBySlug = "agent_ids_by_slug"
+    }
+}

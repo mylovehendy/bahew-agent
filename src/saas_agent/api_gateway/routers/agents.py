@@ -16,6 +16,11 @@ from saas_agent.agent_runtime.agent_spec import (
     _walk_spec_dicts,
     validate_agent_config_payload,
 )
+from saas_agent.agent_runtime.catalog import (
+    REMOVED_ADK1_TEMPLATES,
+    SUPPORTED_ADK2_TEMPLATES,
+    build_agent_capability_catalog,
+)
 from saas_agent.agent_runtime.a2a_server import (
     build_agent_card,
     execute_a2a_message_send,
@@ -43,22 +48,8 @@ from saas_agent.domain.repositories import AgentRepository, AuditLogRepository
 router = APIRouter(prefix="/v1/agents", tags=["agents"])
 
 
-_REMOVED_ADK1_TEMPLATES: dict[str, str] = {
-    "sequential_agent": "sequential_workflow",
-    "parallel_agent": "parallel_workflow",
-    "loop_agent": "loop_workflow",
-}
-_SUPPORTED_ADK2_TEMPLATES: frozenset[str] = frozenset(
-    {
-        "llm_assistant",
-        "sequential_workflow",
-        "parallel_workflow",
-        "loop_workflow",
-        "graph_workflow",
-        "managed_agent",
-        "langgraph_agent",
-    }
-)
+_REMOVED_ADK1_TEMPLATES = REMOVED_ADK1_TEMPLATES
+_SUPPORTED_ADK2_TEMPLATES = SUPPORTED_ADK2_TEMPLATES
 
 
 class CreateAgentRequest(BaseModel):
@@ -365,6 +356,15 @@ async def list_presets(
 ) -> list[AgentPresetSummaryResponse]:
     del principal
     return [AgentPresetSummaryResponse(**entry) for entry in list_agent_presets()]
+
+
+@router.get("/catalog")
+async def get_agent_catalog(
+    principal: PrincipalContext = Depends(require_scopes("agents:read")),
+) -> dict[str, Any]:
+    """Return the live Agent capability catalog (templates, tools, plugins, callbacks, orchestration, schema)."""
+    del principal
+    return build_agent_capability_catalog()
 
 
 @router.get("", response_model=list[AgentResponse])

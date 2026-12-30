@@ -9,6 +9,10 @@ import type { AguiSseFrame, JsonObject, RunAgentInput } from "./protocol/agui.ts
 import type {
   A2uiCatalogListResponse,
   AdkSessionBinding,
+  AgentPresetSummary,
+  AppBlueprintApplyRequest,
+  AppBlueprintApplyResponse,
+  AppBlueprintExport,
   AppInfo,
   ArtifactDetail,
   ArtifactVersionInfo,
@@ -146,6 +150,10 @@ export class SaasAgentClient {
     listBoundAgents: () => Promise<BoundAgent[]>;
     listModels: () => Promise<ModelCatalogResponse>;
     getAgentCapabilities: (agentId: string) => Promise<JsonObject>;
+    getAgentCatalog: () => Promise<JsonObject>;
+    listAgentPresets: () => Promise<AgentPresetSummary[]>;
+    exportBlueprint: () => Promise<AppBlueprintExport>;
+    applyBlueprint: (request: AppBlueprintApplyRequest) => Promise<AppBlueprintApplyResponse>;
     listA2uiCatalogs: () => Promise<A2uiCatalogListResponse>;
     getA2uiCatalog: (catalogKind: string, version?: string) => Promise<JsonObject>;
     triggerAgent: (
@@ -453,6 +461,11 @@ export class SaasAgentClient {
       listModels: () => this.httpClient.getJson<ModelCatalogResponse>("/v1/models"),
       getAgentCapabilities: (agentId) =>
         this.httpClient.getJson<JsonObject>(`/v1/agents/${agentId}/agui/capabilities`),
+      getAgentCatalog: () => this.httpClient.getJson<JsonObject>("/v1/agents/catalog"),
+      listAgentPresets: () => this.httpClient.getJson<AgentPresetSummary[]>("/v1/agents/presets"),
+      exportBlueprint: () => this.httpClient.getJson<AppBlueprintExport>("/v1/apps/me/blueprint"),
+      applyBlueprint: (request) =>
+        this.httpClient.postJson<AppBlueprintApplyResponse>("/v1/apps/me/blueprint/apply", request),
       listA2uiCatalogs: () => this.httpClient.getJson<A2uiCatalogListResponse>("/v1/a2ui/catalogs"),
       getA2uiCatalog: (catalogKind, version = "1.0") =>
         this.httpClient.getJson<JsonObject>(`/v1/a2ui/catalogs/${catalogKind}`, {

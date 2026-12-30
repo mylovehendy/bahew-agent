@@ -141,6 +141,18 @@ class _AppsAPI:
     async def get_agent_capabilities(self, agent_id: str) -> dict[str, Any]:
         return await self._http.get_json(f"/v1/agents/{agent_id}/agui/capabilities")
 
+    async def get_agent_catalog(self) -> dict[str, Any]:
+        return await self._http.get_json("/v1/agents/catalog")
+
+    async def list_agent_presets(self) -> list[dict[str, Any]]:
+        return await self._http.get_json("/v1/agents/presets")
+
+    async def export_blueprint(self) -> dict[str, Any]:
+        return await self._http.get_json("/v1/apps/me/blueprint")
+
+    async def apply_blueprint(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._http.post_json("/v1/apps/me/blueprint/apply", payload)
+
     async def list_a2ui_catalogs(self) -> dict[str, Any]:
         return await self._http.get_json("/v1/a2ui/catalogs")
 
@@ -303,6 +315,50 @@ class _AppsAPI:
         return await self._http.get_json(
             f"/v1/apps/users/{user_id}/credits/ledger", params={"limit": limit}
         )
+
+
+class _AgentsAPI:
+    def __init__(self, http: SaasAgentHttpClient) -> None:
+        self._http = http
+
+    async def list(self) -> list[dict[str, Any]]:
+        return await self._http.get_json("/v1/agents")
+
+    async def get(self, agent_id: str) -> dict[str, Any]:
+        return await self._http.get_json(f"/v1/agents/{agent_id}")
+
+    async def create(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._http.post_json("/v1/agents", payload)
+
+    async def update(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._http.patch_json(f"/v1/agents/{agent_id}", payload)
+
+    async def delete(self, agent_id: str) -> None:
+        await self._http.delete(f"/v1/agents/{agent_id}")
+
+    async def publish(self, agent_id: str, *, changelog: Optional[str] = None) -> dict[str, Any]:
+        return await self._http.post_json(
+            f"/v1/agents/{agent_id}/publish",
+            {"changelog": changelog} if changelog else {},
+        )
+
+    async def list_versions(self, agent_id: str) -> list[dict[str, Any]]:
+        return await self._http.get_json(f"/v1/agents/{agent_id}/versions")
+
+    async def list_presets(self) -> list[dict[str, Any]]:
+        return await self._http.get_json("/v1/agents/presets")
+
+    async def get_catalog(self) -> dict[str, Any]:
+        return await self._http.get_json("/v1/agents/catalog")
+
+    async def get_capabilities(self, agent_id: str) -> dict[str, Any]:
+        return await self._http.get_json(f"/v1/agents/{agent_id}/capabilities")
+
+    async def evaluate(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._http.post_json(f"/v1/agents/{agent_id}/evaluate", payload)
+
+    async def optimize(self, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._http.post_json(f"/v1/agents/{agent_id}/optimize", payload)
 
 
 class _ConversationsAPI:
@@ -1151,6 +1207,7 @@ class SaasAgentAsyncClient:
         self.auth = _AuthAPI(self.http_client, self.auth_coordinator)
         self.users = _UsersAPI(self.http_client)
         self.apps = _AppsAPI(self.http_client)
+        self.agents = _AgentsAPI(self.http_client)
         self.conversations = _ConversationsAPI(self.http_client)
         self.runs = _RunsAPI(self.http_client, self.run_controller)
         self.files = _FilesAPI(self.http_client)
