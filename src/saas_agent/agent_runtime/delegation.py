@@ -427,6 +427,7 @@ class _BackgroundSubagentRecord:
 
 
 CredentialResolverFn = Callable[[str, Optional[str]], Awaitable[tuple[Optional[str], Optional[str]]]]
+CredentialPoolResolverFn = Callable[[str, Optional[str]], Awaitable[list[Any]]]
 CallableAgentListerFn = Callable[[Optional[str], int, Optional[uuid.UUID]], Awaitable[list[AgentModel]]]
 CallableAgentResolverFn = Callable[[str], Awaitable[AgentModel]]
 
@@ -447,6 +448,7 @@ class DelegationCoordinator:
         root_agent_model: AgentModel,
         runner_adapter: Any,
         credential_resolver: Optional[CredentialResolverFn] = None,
+        credential_pool_resolver: Optional[CredentialPoolResolverFn] = None,
         list_agents_fn: Optional[CallableAgentListerFn] = None,
         resolve_agent_fn: Optional[CallableAgentResolverFn] = None,
         run_deadline_monotonic: Optional[float] = None,
@@ -461,6 +463,7 @@ class DelegationCoordinator:
             root_agent_model, settings=self._settings
         )
         self._credential_resolver = credential_resolver
+        self._credential_pool_resolver = credential_pool_resolver
         self._list_agents_fn = list_agents_fn
         self._resolve_agent_fn = resolve_agent_fn
         self._run_deadline_monotonic = run_deadline_monotonic
@@ -693,6 +696,15 @@ class DelegationCoordinator:
             return None, None
         return await self._credential_resolver(provider, model_name)
 
+    async def _resolve_credential_pool(
+        self,
+        provider: str,
+        model_name: Optional[str],
+    ) -> list[Any]:
+        if self._credential_pool_resolver is None:
+            return []
+        return await self._credential_pool_resolver(provider, model_name)
+
     async def list_registered_agents(
         self,
         *,
@@ -796,9 +808,15 @@ class DelegationCoordinator:
                 next_depth=next_depth,
                 is_background=is_bg,
             )
-            api_key, api_base = await self._resolve_credentials(
+            cred_pool = await self._resolve_credential_pool(
                 target_provider, target_model_name
             )
+            if cred_pool:
+                api_key, api_base = cred_pool[0].api_key, cred_pool[0].api_base
+            else:
+                api_key, api_base = await self._resolve_credentials(
+                    target_provider, target_model_name
+                )
 
             effective_max_output_tokens: Optional[int] = None
             if max_output_tokens is not None:
@@ -862,6 +880,7 @@ class DelegationCoordinator:
                 root_agent_model=self.root_agent_model,
                 api_key=api_key,
                 api_base=api_base,
+                gateway_endpoints=cred_pool or None,
             )
 
             node_input = self._format_task_input(task=task, context=context)
@@ -1062,10 +1081,21 @@ class DelegationCoordinator:
                         updated_at=target_model.updated_at,
                     )
 
-            target_creds: dict[tuple[str, Optional[str]], tuple[Optional[str], Optional[str]]] = {}
-            api_key, api_base = await self._resolve_credentials(
+            from saas_agent.agent_runtime.llm_gateway_health import ProviderCredentialsMap
+
+            target_creds = ProviderCredentialsMap()
+            root_pool = await self._resolve_credential_pool(
                 effective_target.model_provider, effective_target.model_name
             )
+            if root_pool:
+                api_key, api_base = root_pool[0].api_key, root_pool[0].api_base
+                target_creds.set_pool(
+                    effective_target.model_provider, effective_target.model_name, root_pool
+                )
+            else:
+                api_key, api_base = await self._resolve_credentials(
+                    effective_target.model_provider, effective_target.model_name
+                )
             target_creds[(effective_target.model_provider, effective_target.model_name)] = (
                 api_key,
                 api_base,
@@ -1077,7 +1107,12 @@ class DelegationCoordinator:
                 default_events_compaction=self._settings.default_events_compaction,
             ):
                 if (prov, mname) not in target_creds:
-                    target_creds[(prov, mname)] = await self._resolve_credentials(prov, mname)
+                    sub_pool = await self._resolve_credential_pool(prov, mname)
+                    if sub_pool:
+                        target_creds[(prov, mname)] = (sub_pool[0].api_key, sub_pool[0].api_base)
+                        target_creds.set_pool(prov, mname, sub_pool)
+                    else:
+                        target_creds[(prov, mname)] = await self._resolve_credentials(prov, mname)
 
             cached_node = self.runner_adapter.build_adk_agent_tree(
                 effective_target,

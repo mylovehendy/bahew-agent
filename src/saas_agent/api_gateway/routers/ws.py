@@ -115,11 +115,11 @@ def _parse_pcm_sample_rate(mime_type: Optional[str], default: int = 24000) -> in
 
 
 def _is_transient_live_event(event: Any) -> bool:
-    """Return True for high-frequency audio frames and interim captions kept out of PostgreSQL."""
+    """Return True for high-frequency audio/video frames and interim captions kept out of PostgreSQL."""
     if getattr(event, "type", None) != EventType.CUSTOM:
         return False
     name = getattr(event, "name", None)
-    if name == "adk_live_audio":
+    if name in ("adk_live_audio", "adk_live_video"):
         return True
     if name in ("adk_live_input_transcription", "adk_live_output_transcription"):
         val = getattr(event, "value", None)
@@ -566,6 +566,8 @@ async def websocket_conversation_endpoint(
                     "audio_in_bytes": 0,
                     "audio_out_bytes": 0,
                     "audio_out_chunks": 0,
+                    "video_out_bytes": 0,
+                    "video_out_chunks": 0,
                     "live_architecture": live_architecture,
                     "audio_transport": audio_transport,
                     "timed_out": False,
@@ -734,6 +736,15 @@ async def websocket_conversation_endpoint(
                                         app_id=app_id_str,
                                         direction="out",
                                     ).inc(out_bytes)
+                        elif (
+                            getattr(safe_evt, "type", None) == EventType.CUSTOM
+                            and getattr(safe_evt, "name", None) == "adk_live_video"
+                            and isinstance(getattr(safe_evt, "value", None), dict)
+                        ):
+                            out_v_b64 = safe_evt.value.get("data_base64")
+                            if isinstance(out_v_b64, str) and out_v_b64:
+                                _state["video_out_bytes"] += _estimate_base64_decoded_bytes(out_v_b64)
+                                _state["video_out_chunks"] += 1
 
                         if _is_transient_live_event(safe_evt):
                             await _safe_send_json(
@@ -893,6 +904,24 @@ async def websocket_conversation_endpoint(
                             "audio_out_bytes": _state["audio_out_bytes"],
                             "audio_out_chunks": _state["audio_out_chunks"],
                         }
+                        if _state["video_out_chunks"] > 0:
+                            live_metrics["video_out_bytes"] = _state["video_out_bytes"]
+                            live_metrics["video_out_chunks"] = _state["video_out_chunks"]
+                        if usage_totals.total_tokens > 0:
+                            token_usage_summary: dict[str, Any] = {
+                                "prompt_tokens": usage_totals.prompt_tokens,
+                                "completion_tokens": usage_totals.completion_tokens,
+                                "total_tokens": usage_totals.total_tokens,
+                            }
+                            if usage_totals.reasoning_tokens is not None:
+                                token_usage_summary["reasoning_tokens"] = usage_totals.reasoning_tokens
+                            if usage_totals.cached_input_tokens is not None:
+                                token_usage_summary["cached_input_tokens"] = usage_totals.cached_input_tokens
+                            if usage_totals.cache_write_input_tokens is not None:
+                                token_usage_summary["cache_write_input_tokens"] = (
+                                    usage_totals.cache_write_input_tokens
+                                )
+                            live_metrics["token_usage"] = token_usage_summary
                         _state["final_metrics"] = live_metrics
                         _sbx_ctx.__exit__(None, None, None)
                         _otel_ctx.__exit__(None, None, None)

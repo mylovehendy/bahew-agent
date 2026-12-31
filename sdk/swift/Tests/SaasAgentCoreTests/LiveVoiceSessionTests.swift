@@ -153,6 +153,15 @@ final class LiveVoiceSessionTests: XCTestCase {
         XCTAssertTrue(ctrl.toggleMute())
         ctrl.setAudioRoute(.bluetooth)
         XCTAssertEqual(ctrl.state.activeAudioRoute, .bluetooth)
+
+        fakeConn.push(.text(#"{"type":"live_agui_event","live_id":"live-1","run_id":"r-1","seq":6,"ephemeral":false,"event":{"type":"CUSTOM","name":"adk_live_turn_complete","value":{"turn_complete":true,"turn_complete_reason":"RESPONSE_REJECTED"}}}"#))
+        fakeConn.push(.text(#"{"type":"live_agui_event","live_id":"live-1","run_id":"r-1","seq":7,"ephemeral":true,"event":{"type":"CUSTOM","name":"adk_live_usage","value":{"prompt_tokens":90,"output_tokens":30,"total_tokens":120}}}"#))
+        fakeConn.push(.text(#"{"type":"live_agui_event","live_id":"live-1","run_id":"r-1","seq":8,"ephemeral":true,"event":{"type":"CUSTOM","name":"adk_live_video","value":{"mime_type":"video/mp4","data_base64":"AAAA"}}}"#))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(ctrl.state.lastTurnCompleteReason, "RESPONSE_REJECTED")
+        XCTAssertEqual(ctrl.state.lastUsage?["total_tokens"]?.doubleValue, 120)
+        XCTAssertEqual(ctrl.state.lastVideoFrame?["mime_type"]?.stringValue, "video/mp4")
+
         await ctrl.close()
     }
 }

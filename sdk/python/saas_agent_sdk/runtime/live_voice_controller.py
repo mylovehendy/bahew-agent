@@ -62,6 +62,9 @@ class LiveVoiceUiState:
     live_architecture: Optional[str] = None
     audio_transport: Optional[str] = None
     interaction_status: Optional[str] = None
+    last_turn_complete_reason: Optional[str] = None
+    last_usage: Optional[JsonObject] = None
+    last_video_frame: Optional[JsonObject] = None
     resumption_handle: Optional[str] = None
     go_away_warning: bool = False
     is_muted: bool = False
@@ -372,14 +375,21 @@ class LiveVoiceSessionController:
             )
         elif event.name == "adk_live_turn_complete":
             still_working = self._state.interaction_status == "IN_PROGRESS"
+            reason = payload.get("turn_complete_reason")
+            reason_str = reason if isinstance(reason, str) and reason else self._state.last_turn_complete_reason
             self._update_state(
                 replace(
                     self._state,
                     phase=self._state.phase if still_working else LiveVoicePhase.LISTENING,
                     active_tool_name=self._state.active_tool_name if still_working else None,
                     interaction_status=self._state.interaction_status if still_working else None,
+                    last_turn_complete_reason=reason_str,
                 )
             )
+        elif event.name == "adk_live_usage":
+            self._update_state(replace(self._state, last_usage=dict(payload)))
+        elif event.name == "adk_live_video":
+            self._update_state(replace(self._state, last_video_frame=dict(payload)))
         elif event.name == "adk_live_session_resumption":
             handle = payload.get("new_handle") or payload.get("newHandle")
             if isinstance(handle, str) and handle:

@@ -77,6 +77,8 @@ import {
 import { getCustomData, getCustomList } from "../../lib/refineHelpers";
 import { useAuthSession } from "../../lib/useAuthSession";
 import type {
+  LlmGatewayHealthItem,
+  LlmGatewayHealthResponse,
   MediaFallbackGatewayDraft,
   MediaFallbackGatewayItem,
   MediaGatewayHealthItem,
@@ -178,17 +180,27 @@ export function PlatformGatewaysPage() {
     queryOptions: { enabled: hasAdminAccess },
   });
 
+  const llmHealthQuery = useCustom<LlmGatewayHealthResponse>({
+    url: "/v1/platform/admin/gateways/llm-health",
+    method: "get",
+    queryOptions: { enabled: hasAdminAccess },
+  });
+
   const snapshot = getCustomData(settingsQuery);
   const mediaModels = getCustomList(mediaModelsQuery);
   const mediaHealth = getCustomData(mediaHealthQuery);
+  const llmHealth = getCustomData(llmHealthQuery);
 
   const healthByChannelId = useMemo(() => {
-    const map: Record<string, MediaGatewayHealthItem> = {};
+    const map: Record<string, MediaGatewayHealthItem | LlmGatewayHealthItem> = {};
     for (const h of mediaHealth?.items ?? []) {
       map[h.channel_id] = h;
     }
+    for (const h of llmHealth?.items ?? []) {
+      map[h.channel_id] = h;
+    }
     return map;
-  }, [mediaHealth?.items]);
+  }, [mediaHealth?.items, llmHealth?.items]);
 
   const itemsByKey = useMemo(() => {
     const map: Record<string, PlatformGatewaySettingItem> = {};
@@ -345,7 +357,32 @@ export function PlatformGatewaysPage() {
   const refetchSnapshot = async () => {
     const result = await settingsQuery.query.refetch();
     void mediaHealthQuery.query.refetch();
+    void llmHealthQuery.query.refetch();
     return result.data?.data as PlatformGatewaySettingsResponse | undefined;
+  };
+
+  const handleResetLlmHealth = async (channelId?: string) => {
+    setResettingChannelId(channelId || "__all_llm__");
+    try {
+      const res = await apiRequest<LlmGatewayHealthResponse>(
+        "/v1/platform/admin/gateways/llm-health/reset",
+        {
+          method: "POST",
+          plane: "platform_admin",
+          json: channelId ? { channel_id: channelId } : {},
+        },
+      );
+      message.success(
+        channelId
+          ? "已重置该语言模型网关熔断冷却状态"
+          : `已重置全部语言模型网关熔断状态（清除 ${res.cleared_count ?? 0} 条）`,
+      );
+      void llmHealthQuery.query.refetch();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "重置熔断失败");
+    } finally {
+      setResettingChannelId(null);
+    }
   };
 
   const handleResetMediaHealth = async (channelId?: string) => {
@@ -373,20 +410,21 @@ export function PlatformGatewaysPage() {
   };
 
   const handleProbeFallback = async (
-    target: "image_gateway" | "video_gateway",
+    target: "image_gateway" | "video_gateway" | "openai" | "gemini" | "anthropic" | "deepseek",
     entry: MediaFallbackGatewayDraft,
+    requireApiBase: boolean,
   ) => {
-    if (!entry.api_base?.trim()) {
+    if (requireApiBase && !entry.api_base?.trim()) {
       message.warning("请先填写备用网关 Base URL");
       return;
     }
     const probeKey = `${target}:${entry.id}`;
     setProbingTarget(probeKey);
     try {
-      const payload: Record<string, unknown> = {
-        target,
-        api_base: entry.api_base.trim().replace(/\/+$/, ""),
-      };
+      const payload: Record<string, unknown> = { target };
+      if (entry.api_base?.trim()) {
+        payload.api_base = entry.api_base.trim().replace(/\/+$/, "");
+      }
       if (entry.has_api_key) {
         payload.fallback_id = entry.id;
       }
@@ -512,8 +550,14 @@ export function PlatformGatewaysPage() {
           }
           seenIds.add(entry.id);
           const base = (entry.api_base || "").trim();
-          if (!base || !/^https?:\/\/.+/i.test(base)) {
+          const isMediaFb =
+            key === "image_gateway_fallbacks" || key === "video_gateway_fallbacks";
+          if (isMediaFb && (!base || !/^https?:\/\/.+/i.test(base))) {
             errors[key] = `备用网关「${label}」需要有效的 http(s):// Base URL`;
+            break;
+          }
+          if (!isMediaFb && base && !/^https?:\/\/.+/i.test(base)) {
+            errors[key] = `备用网关「${label}」Base URL 必须以 http:// 或 https:// 开头`;
             break;
           }
           if (!entry.has_api_key && !(entry.api_key || "").trim()) {
@@ -872,6 +916,10 @@ export function PlatformGatewaysPage() {
               {effort || "默认"} / {summary || "默认"}
             </span>,
           )}
+          {kvRow(
+            "故障冷却时间",
+            <span>{String(itemsByKey["llm_gateway_cooldown_seconds"]?.value ?? 60)} 秒</span>,
+          )}
           {!readiness.ready && (
             <Alert
               type="warning"
@@ -1085,6 +1133,39 @@ export function PlatformGatewaysPage() {
               {modelVal || "未设置"}
             </Typography.Text>,
           )}
+        {(group.id === "llm_openai" ||
+          group.id === "llm_gemini" ||
+          group.id === "llm_anthropic" ||
+          group.id === "llm_deepseek") &&
+          (() => {
+            const llmMeta: Record<string, { fbKey: string; family: string }> = {
+              llm_openai: { fbKey: "openai_api_fallbacks", family: "openai" },
+              llm_gemini: { fbKey: "google_api_fallbacks", family: "gemini" },
+              llm_anthropic: { fbKey: "anthropic_api_fallbacks", family: "anthropic" },
+              llm_deepseek: { fbKey: "deepseek_api_fallbacks", family: "deepseek" },
+            };
+            const { fbKey, family } = llmMeta[group.id];
+            const fbs = Array.isArray(itemsByKey[fbKey]?.value)
+              ? (itemsByKey[fbKey].value as MediaFallbackGatewayItem[])
+              : [];
+            const enabledCount = fbs.filter((e) => e.enabled !== false && e.has_api_key).length;
+            const cooldownItems = (llmHealth?.items ?? []).filter(
+              (h) => h.family === family && h.status === "cooldown",
+            );
+            return kvRow(
+              "容灾备用池",
+              <Space size={6}>
+                <Tag color={enabledCount > 0 ? "blue" : "default"} style={{ marginInlineEnd: 0 }}>
+                  {enabledCount} / {fbs.length} 已启用
+                </Tag>
+                {cooldownItems.length > 0 && (
+                  <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                    {cooldownItems.length} 冷却中
+                  </Tag>
+                )}
+              </Space>,
+            );
+          })()}
         {group.id === "media_image" &&
           (() => {
             const fbs = Array.isArray(itemsByKey["image_gateway_fallbacks"]?.value)
@@ -1229,14 +1310,140 @@ export function PlatformGatewaysPage() {
     let control: React.ReactNode = null;
 
     if (item.value_type === "gateway_endpoint_list") {
-      const isImage = key === "image_gateway_fallbacks";
-      const probeTarget: "image_gateway" | "video_gateway" = isImage
-        ? "image_gateway"
-        : "video_gateway";
+      const fbPoolMeta: Record<
+        string,
+        {
+          isLlm: boolean;
+          isImage: boolean;
+          family?: "openai" | "gemini" | "anthropic" | "deepseek";
+          probeTarget: "image_gateway" | "video_gateway" | "openai" | "gemini" | "anthropic" | "deepseek";
+          idPrefix: string;
+          defaultProvider: string;
+          primaryChannelId: string;
+          fallbackChannelPrefix: string;
+          cooldownKey: string;
+          cooldownGroupId: string;
+          basePlaceholder: string;
+          protocolOptions?: Array<{ value: string; label: string }>;
+        }
+      > = {
+        image_gateway_fallbacks: {
+          isLlm: false,
+          isImage: true,
+          probeTarget: "image_gateway",
+          idPrefix: "img-gw",
+          defaultProvider: "openai_images",
+          primaryChannelId: "platform_primary:image",
+          fallbackChannelPrefix: "platform_fallback:",
+          cooldownKey: "media_gateway_cooldown_seconds",
+          cooldownGroupId: "media_webhook",
+          basePlaceholder: "https://backup-image.example/v1",
+        },
+        video_gateway_fallbacks: {
+          isLlm: false,
+          isImage: false,
+          probeTarget: "video_gateway",
+          idPrefix: "vid-gw",
+          defaultProvider: "openai_async_videos",
+          primaryChannelId: "platform_primary:video",
+          fallbackChannelPrefix: "platform_fallback:",
+          cooldownKey: "media_gateway_cooldown_seconds",
+          cooldownGroupId: "media_webhook",
+          basePlaceholder: "https://backup-video.example/v1",
+          protocolOptions: [
+            { value: "openai_async_videos", label: "openai_async_videos（APIMart 等 /videos/generations）" },
+            { value: "openai_videos", label: "openai_videos（OpenAI 官方 /videos）" },
+          ],
+        },
+        openai_api_fallbacks: {
+          isLlm: true,
+          isImage: false,
+          family: "openai",
+          probeTarget: "openai",
+          idPrefix: "oai-gw",
+          defaultProvider: "",
+          primaryChannelId: "platform_primary:openai",
+          fallbackChannelPrefix: "platform_fallback:openai:",
+          cooldownKey: "llm_gateway_cooldown_seconds",
+          cooldownGroupId: "llm_defaults",
+          basePlaceholder: "留空使用官方默认 (https://api.openai.com/v1)",
+          protocolOptions: [
+            { value: "", label: "跟随主协议（默认）" },
+            { value: "openai_native", label: "openai_native（Chat Completions）" },
+            { value: "openai_responses", label: "openai_responses（Responses API）" },
+            { value: "azure_openai_responses", label: "azure_openai_responses（Azure Responses）" },
+            { value: "openai", label: "openai（LiteLLM）" },
+            { value: "openai_compatible", label: "openai_compatible（通用兼容）" },
+          ],
+        },
+        google_api_fallbacks: {
+          isLlm: true,
+          isImage: false,
+          family: "gemini",
+          probeTarget: "gemini",
+          idPrefix: "gem-gw",
+          defaultProvider: "",
+          primaryChannelId: "platform_primary:gemini",
+          fallbackChannelPrefix: "platform_fallback:gemini:",
+          cooldownKey: "llm_gateway_cooldown_seconds",
+          cooldownGroupId: "llm_defaults",
+          basePlaceholder: "留空使用官方默认 (https://generativelanguage.googleapis.com)",
+          protocolOptions: [
+            { value: "", label: "跟随主协议（默认）" },
+            { value: "gemini", label: "gemini（Native）" },
+            { value: "gemma", label: "gemma（Gemini API）" },
+            { value: "openai_native", label: "openai_native（OpenAI 兼容中转）" },
+            { value: "openai_compatible", label: "openai_compatible（通用兼容）" },
+          ],
+        },
+        anthropic_api_fallbacks: {
+          isLlm: true,
+          isImage: false,
+          family: "anthropic",
+          probeTarget: "anthropic",
+          idPrefix: "ant-gw",
+          defaultProvider: "",
+          primaryChannelId: "platform_primary:anthropic",
+          fallbackChannelPrefix: "platform_fallback:anthropic:",
+          cooldownKey: "llm_gateway_cooldown_seconds",
+          cooldownGroupId: "llm_defaults",
+          basePlaceholder: "留空使用官方默认 (https://api.anthropic.com)",
+          protocolOptions: [
+            { value: "", label: "跟随主协议（默认）" },
+            { value: "anthropic_native", label: "anthropic_native（Messages API）" },
+            { value: "anthropic", label: "anthropic（LiteLLM）" },
+            { value: "openai_native", label: "openai_native（OpenAI 兼容中转）" },
+            { value: "openai_compatible", label: "openai_compatible（通用兼容）" },
+          ],
+        },
+        deepseek_api_fallbacks: {
+          isLlm: true,
+          isImage: false,
+          family: "deepseek",
+          probeTarget: "deepseek",
+          idPrefix: "ds-gw",
+          defaultProvider: "",
+          primaryChannelId: "platform_primary:deepseek",
+          fallbackChannelPrefix: "platform_fallback:deepseek:",
+          cooldownKey: "llm_gateway_cooldown_seconds",
+          cooldownGroupId: "llm_defaults",
+          basePlaceholder: "留空使用官方默认 (https://api.deepseek.com/v1)",
+          protocolOptions: [
+            { value: "", label: "跟随主协议（默认）" },
+            { value: "deepseek", label: "deepseek（DeepSeek）" },
+            { value: "openai_native", label: "openai_native（OpenAI 兼容中转）" },
+            { value: "openai_compatible", label: "openai_compatible（通用兼容）" },
+          ],
+        },
+      };
+      const meta = fbPoolMeta[key] ?? fbPoolMeta.image_gateway_fallbacks;
+      const isLlm = meta.isLlm;
+      const probeTarget = meta.probeTarget;
       const list = Array.isArray(draft[key]) ? (draft[key] as MediaFallbackGatewayDraft[]) : [];
-      const cooldownSeconds = Number(itemsByKey["media_gateway_cooldown_seconds"]?.value ?? 60);
-      const primaryHealth =
-        healthByChannelId[isImage ? "platform_primary:image" : "platform_primary:video"];
+      const cooldownSeconds = Number(itemsByKey[meta.cooldownKey]?.value ?? 60);
+      const primaryHealth = healthByChannelId[meta.primaryChannelId];
+      const resetChannelHealth = (cid: string) =>
+        isLlm ? handleResetLlmHealth(cid) : handleResetMediaHealth(cid);
 
       const updateList = (nextList: MediaFallbackGatewayDraft[]) => {
         handleFieldChange(key, nextList);
@@ -1244,14 +1451,14 @@ export function PlatformGatewaysPage() {
 
       const addFallback = () => {
         const rand = Math.random().toString(36).slice(2, 8);
-        const newId = `${isImage ? "img" : "vid"}-gw-${rand}`;
+        const newId = `${meta.idPrefix}-${rand}`;
         const nextPriority = list.reduce((m, e) => Math.max(m, Number(e.priority || 200)), 190) + 10;
         updateList([
           ...list,
           {
             id: newId,
             name: `备用网关 ${list.length + 1}`,
-            gateway_provider: isImage ? "openai_images" : "openai_async_videos",
+            gateway_provider: meta.defaultProvider,
             api_base: "",
             api_key: "",
             priority: nextPriority,
@@ -1292,7 +1499,7 @@ export function PlatformGatewaysPage() {
                     <Button
                       size="small"
                       loading={resettingChannelId === primaryHealth.channel_id}
-                      onClick={() => void handleResetMediaHealth(primaryHealth.channel_id)}
+                      onClick={() => void resetChannelHealth(primaryHealth.channel_id)}
                     >
                       重置主网关熔断
                     </Button>
@@ -1301,7 +1508,7 @@ export function PlatformGatewaysPage() {
                     size="small"
                     type="link"
                     style={{ padding: 0, height: "auto", fontSize: 12 }}
-                    onClick={() => openGroupDrawer("media_webhook")}
+                    onClick={() => openGroupDrawer(meta.cooldownGroupId)}
                   >
                     调整冷却时间
                   </Button>
@@ -1325,7 +1532,7 @@ export function PlatformGatewaysPage() {
             </div>
           ) : (
             list.map((entry, idx) => {
-              const fbHealth = healthByChannelId[`platform_fallback:${entry.id}`];
+              const fbHealth = healthByChannelId[`${meta.fallbackChannelPrefix}${entry.id}`];
               const fbProbeKey = `${probeTarget}:${entry.id}`;
               const fbProbeRes = fallbackProbeResults[fbProbeKey];
               const mapDraft = fallbackModelMapDrafts[entry.id] ?? {
@@ -1379,7 +1586,7 @@ export function PlatformGatewaysPage() {
                           type="link"
                           style={{ padding: 0, height: "auto" }}
                           loading={resettingChannelId === fbHealth.channel_id}
-                          onClick={() => void handleResetMediaHealth(fbHealth.channel_id)}
+                          onClick={() => void resetChannelHealth(fbHealth.channel_id)}
                         >
                           重置熔断
                         </Button>
@@ -1403,7 +1610,7 @@ export function PlatformGatewaysPage() {
                         <Input
                           size="small"
                           value={entry.name}
-                          placeholder="例如：APIMart 备用"
+                          placeholder={isLlm ? "例如：OpenAI 备用中转" : "例如：APIMart 备用"}
                           onChange={(e) => patchEntry({ name: e.target.value })}
                         />
                       </Col>
@@ -1421,40 +1628,29 @@ export function PlatformGatewaysPage() {
                       </Col>
                     </Row>
 
-                    {!isImage && (
+                    {meta.protocolOptions && (
                       <div>
                         <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                          视频协议类型
+                          {isLlm ? "协议覆写（可选）" : "视频协议类型"}
                         </Typography.Text>
                         <Select
                           size="small"
                           style={{ width: "100%" }}
-                          value={entry.gateway_provider || "openai_async_videos"}
+                          value={isLlm ? (entry.gateway_provider ?? "") : (entry.gateway_provider || meta.defaultProvider)}
                           onChange={(v) => patchEntry({ gateway_provider: v })}
-                          options={[
-                            {
-                              value: "openai_async_videos",
-                              label: "openai_async_videos（APIMart 等 /videos/generations）",
-                            },
-                            {
-                              value: "openai_videos",
-                              label: "openai_videos（OpenAI 官方 /videos）",
-                            },
-                          ]}
+                          options={meta.protocolOptions}
                         />
                       </div>
                     )}
 
                     <div>
                       <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                        Base URL
+                        Base URL{isLlm ? "（可选）" : ""}
                       </Typography.Text>
                       <Input
                         size="small"
                         value={entry.api_base}
-                        placeholder={
-                          isImage ? "https://backup-image.example/v1" : "https://backup-video.example/v1"
-                        }
+                        placeholder={meta.basePlaceholder}
                         onChange={(e) => patchEntry({ api_base: e.target.value })}
                       />
                     </div>
@@ -1568,51 +1764,53 @@ export function PlatformGatewaysPage() {
                       </Space.Compact>
                     </div>
 
-                    <Collapse
-                      size="small"
-                      ghost
-                      items={[
-                        {
-                          key: "adapter_cfg",
-                          label: (
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                              高级协议字段映射（adapter_config JSON，可选）
-                            </Typography.Text>
-                          ),
-                          children: (
-                            <Input.TextArea
-                              rows={3}
-                              style={{ fontFamily: "monospace", fontSize: 12 }}
-                              value={entry.adapter_config_text ?? ""}
-                              placeholder='{"submit_path":"/images/generations","field_map":{"duration":"seconds"}}'
-                              onChange={(e) => {
-                                const textVal = e.target.value;
-                                if (!textVal.trim()) {
-                                  patchEntry({
-                                    adapter_config_text: "",
-                                    adapter_config: {},
-                                  });
-                                  return;
-                                }
-                                try {
-                                  const parsed = JSON.parse(textVal);
-                                  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    {!isLlm && (
+                      <Collapse
+                        size="small"
+                        ghost
+                        items={[
+                          {
+                            key: "adapter_cfg",
+                            label: (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                高级协议字段映射（adapter_config JSON，可选）
+                              </Typography.Text>
+                            ),
+                            children: (
+                              <Input.TextArea
+                                rows={3}
+                                style={{ fontFamily: "monospace", fontSize: 12 }}
+                                value={entry.adapter_config_text ?? ""}
+                                placeholder='{"submit_path":"/images/generations","field_map":{"duration":"seconds"}}'
+                                onChange={(e) => {
+                                  const textVal = e.target.value;
+                                  if (!textVal.trim()) {
                                     patchEntry({
-                                      adapter_config_text: textVal,
-                                      adapter_config: parsed as Record<string, unknown>,
+                                      adapter_config_text: "",
+                                      adapter_config: {},
                                     });
                                     return;
                                   }
-                                } catch {
-                                  // keep raw text so validateDraft flags it on save
-                                }
-                                patchEntry({ adapter_config_text: textVal });
-                              }}
-                            />
-                          ),
-                        },
-                      ]}
-                    />
+                                  try {
+                                    const parsed = JSON.parse(textVal);
+                                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                                      patchEntry({
+                                        adapter_config_text: textVal,
+                                        adapter_config: parsed as Record<string, unknown>,
+                                      });
+                                      return;
+                                    }
+                                  } catch {
+                                    // keep raw text so validateDraft flags it on save
+                                  }
+                                  patchEntry({ adapter_config_text: textVal });
+                                }}
+                              />
+                            ),
+                          },
+                        ]}
+                      />
+                    )}
 
                     <div
                       style={{
@@ -1626,7 +1824,7 @@ export function PlatformGatewaysPage() {
                         size="small"
                         icon={<ThunderboltOutlined />}
                         loading={probingTarget === fbProbeKey}
-                        onClick={() => void handleProbeFallback(probeTarget, entry)}
+                        onClick={() => void handleProbeFallback(probeTarget, entry, !isLlm)}
                       >
                         测试连通性
                       </Button>

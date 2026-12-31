@@ -299,7 +299,8 @@ class ChatViewModel(
 - `phase: RunPhase`：`QUEUED_LOCAL` / `STARTING` / `THINKING` / `STREAMING` / `INTERRUPTED` / `COMPLETED` / `CANCELLED` / `FAILED`
 - `messages: List<StreamingTextMessage>`：流式文本气泡列表（含 `isComplete` 与 `subagentRunId`）
 - `reasoningMessages: List<StreamingReasoningMessage>`：当 Agent 开启 `capabilities.reasoning.supported=true` 时的思考流内容；未开启时可通过 `activeSteps.contains("thinking")` 展示“正在思考”占位动画
-- `progressActivities: List<ActivitySurfaceState>`：服务端在首字吐出前与工具等待期发射的 `ACTIVITY_SNAPSHOT(PROGRESS)` 进度与耗时心跳（`content["phase"]`、`content["elapsedSeconds"]`）
+- `progressActivities: List<ActivitySurfaceState>`：服务端在首字吐出前、工具等待期与原生工具执行期发射的 `ACTIVITY_SNAPSHOT(PROGRESS)` 进度与耗时心跳（`content["phase"]` 如 `"provider_native_tool"`、`content["toolType"]`、`content["toolPhase"]`、`content["query"]`、`content["elapsedSeconds"]`）
+- `providerNativeTools: List<ProviderNativeToolState>`：自动归约 `provider_native_tool_progress` 与 `provider_native_tool_result`（忽略 `annotation` 进度事件；累加 `code_delta` / `arguments_delta`，按 `callId` 合并 `queries`、`sources` 与终态 `result`）
 - `toolCalls: List<ToolCallState>`：工具调用名称、流式参数 JSON、执行结果
 - `subagents: Map<String, SubagentBranchState>`：多 Agent 委派并行分支状态
 - `a2uiSurfaces: List<ActivitySurfaceState>`：`activityType == "a2ui-surface"` 的原始动态界面活动载荷
@@ -429,7 +430,8 @@ val voiceSession = agentSdk.openLiveVoiceSession(
     preferBinaryAudio = true,
 )
 
-// 2. 在 Compose / ViewModel 订阅会话状态（phase、captions、activeToolName、isMuted、activeAudioRoute、availableAudioRoutes、interactionStatus、resumptionHandle、goAwayWarning、metrics、errorMessage）
+// 2. 在 Compose / ViewModel 订阅会话状态（phase、captions、activeToolName、isMuted、activeAudioRoute、availableAudioRoutes、interactionStatus、lastTurnCompleteReason、lastUsage、lastVideoFrame、resumptionHandle、goAwayWarning、metrics、errorMessage）
+// 标准流式场景下，AguiEventReducer 会自动将 adk_tool_display_names 映射到 RunUiState.toolDisplayNames 与 ToolCallState.displayName
 val uiJob = viewModelScope.launch {
     voiceSession.state.collect { state ->
         // state.phase: IDLE / CONNECTING / LISTENING / TOOL_RUNNING / SPEAKING / STOPPED / ERROR

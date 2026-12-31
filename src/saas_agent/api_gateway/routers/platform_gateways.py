@@ -113,6 +113,30 @@ class ResetMediaGatewayHealthRequest(BaseModel):
     channel_id: Optional[str] = None
 
 
+class LlmGatewayHealthItem(BaseModel):
+    channel_id: str
+    family: Literal["openai", "gemini", "anthropic", "deepseek"]
+    name: str
+    source: Literal["platform_primary", "platform_fallback"]
+    fallback_id: Optional[str] = None
+    enabled: bool = True
+    status: Literal["healthy", "cooldown"]
+    cooldown_remaining_seconds: int = 0
+    fail_count: int = 0
+    failed_at: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+class LlmGatewayHealthResponse(BaseModel):
+    cooldown_seconds: int
+    items: list[LlmGatewayHealthItem] = Field(default_factory=list)
+    cleared_count: Optional[int] = None
+
+
+class ResetLlmGatewayHealthRequest(BaseModel):
+    channel_id: Optional[str] = None
+
+
 class ProbePlatformGatewayResponse(BaseModel):
     ok: bool
     target: str
@@ -151,6 +175,55 @@ def _build_platform_probe_request(
 ) -> tuple[str, Optional[str], Optional[str], dict[str, str]]:
     clean_override_base = normalize_api_base(api_base)
     clean_override_key = api_key.strip() if api_key and api_key.strip() else None
+
+    _LLM_PROBE_FALLBACK_KEYS: dict[str, tuple[str, str]] = {
+        "openai": ("openai_api_fallbacks", "openai_native"),
+        "gemini": ("google_api_fallbacks", "gemini"),
+        "anthropic": ("anthropic_api_fallbacks", "anthropic_native"),
+        "deepseek": ("deepseek_api_fallbacks", "deepseek"),
+    }
+    if target in _LLM_PROBE_FALLBACK_KEYS and fallback_id and fallback_id.strip():
+        fb_field, default_proto = _LLM_PROBE_FALLBACK_KEYS[target]
+        fb = _find_fallback_entry(settings, fb_field, fallback_id)
+        if fb is None and (not clean_override_base or not clean_override_key):
+            raise ResourceNotFoundError("FallbackGateway", fallback_id.strip())
+        eff_key = clean_override_key or (str(fb.get("api_key") or "").strip() if fb else "") or None
+        raw_proto = str(fb.get("gateway_provider") or "").strip().lower() if fb else ""
+        eff_proto = raw_proto or default_proto
+        if eff_proto in ("gemini", "gemma"):
+            eff_base = (
+                clean_override_base
+                or normalize_api_base(fb.get("api_base") if fb else None)
+                or "https://generativelanguage.googleapis.com"
+            )
+            probe_url = (
+                f"{eff_base}/models"
+                if eff_base.endswith(("/v1", "/v1beta", "/v1alpha"))
+                else f"{eff_base}/v1beta/models"
+            )
+            headers = {"x-goog-api-key": eff_key} if eff_key else {}
+            return probe_url, eff_base, eff_key, headers
+        if eff_proto in ("anthropic", "anthropic_native"):
+            eff_base = (
+                clean_override_base
+                or normalize_api_base(fb.get("api_base") if fb else None)
+                or "https://api.anthropic.com"
+            )
+            probe_url = f"{eff_base}/models" if eff_base.endswith("/v1") else f"{eff_base}/v1/models"
+            headers = {"anthropic-version": "2023-06-01"}
+            if eff_key:
+                headers["x-api-key"] = eff_key
+            return probe_url, eff_base, eff_key, headers
+        default_base = (
+            "https://api.deepseek.com/v1" if eff_proto == "deepseek" else "https://api.openai.com/v1"
+        )
+        eff_base = (
+            clean_override_base
+            or normalize_api_base(fb.get("api_base") if fb else None)
+            or default_base
+        )
+        headers = {"Authorization": f"Bearer {eff_key}"} if eff_key else {}
+        return f"{eff_base}/models", eff_base, eff_key, headers
 
     if target == "openai":
         eff_base = clean_override_base or normalize_api_base(settings.openai_api_base) or "https://api.openai.com/v1"
@@ -567,5 +640,98 @@ async def reset_media_gateway_health(
         channel_id=payload.channel_id,
     )
     resp = await _collect_media_gateway_health(request)
+    resp.cleared_count = cleared
+    return resp
+
+
+async def _collect_llm_gateway_health(request: Request) -> LlmGatewayHealthResponse:
+    settings = request.app.state.settings
+    tracker = getattr(request.app.state, "llm_gateway_health", None)
+    if tracker is None:
+        from saas_agent.agent_runtime.llm_gateway_health import get_llm_health_tracker
+
+        tracker = get_llm_health_tracker(settings)
+
+    family_defs: tuple[tuple[Literal["openai", "gemini", "anthropic", "deepseek"], str, str], ...] = (
+        ("openai", "平台主 OpenAI / 兼容网关", "openai_api_fallbacks"),
+        ("gemini", "平台主 Gemini 网关", "google_api_fallbacks"),
+        ("anthropic", "平台主 Anthropic 网关", "anthropic_api_fallbacks"),
+        ("deepseek", "平台主 DeepSeek 网关", "deepseek_api_fallbacks"),
+    )
+    descriptors: list[dict[str, Any]] = []
+    for family, primary_name, fb_field in family_defs:
+        descriptors.append(
+            {
+                "channel_id": f"platform_primary:{family}",
+                "family": family,
+                "name": primary_name,
+                "source": "platform_primary",
+                "fallback_id": None,
+                "enabled": True,
+            }
+        )
+        for entry in getattr(settings, fb_field, None) or []:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            fb_id = str(entry["id"])
+            descriptors.append(
+                {
+                    "channel_id": f"platform_fallback:{family}:{fb_id}",
+                    "family": family,
+                    "name": str(entry.get("name") or fb_id),
+                    "source": "platform_fallback",
+                    "fallback_id": fb_id,
+                    "enabled": bool(entry.get("enabled", True)),
+                }
+            )
+
+    health_map = await tracker.get_channels_health([d["channel_id"] for d in descriptors])
+    items: list[LlmGatewayHealthItem] = []
+    for desc in descriptors:
+        st = health_map.get(desc["channel_id"], {})
+        items.append(
+            LlmGatewayHealthItem(
+                channel_id=desc["channel_id"],
+                family=desc["family"],
+                name=desc["name"],
+                source=desc["source"],
+                fallback_id=desc["fallback_id"],
+                enabled=desc["enabled"],
+                status=st.get("status", "healthy"),
+                cooldown_remaining_seconds=int(st.get("cooldown_remaining_seconds") or 0),
+                fail_count=int(st.get("fail_count") or 0),
+                failed_at=st.get("failed_at"),
+                last_error=st.get("last_error"),
+            )
+        )
+    return LlmGatewayHealthResponse(
+        cooldown_seconds=max(0, int(getattr(settings, "llm_gateway_cooldown_seconds", 60) or 0)),
+        items=items,
+    )
+
+
+@router.get("/llm-health", response_model=LlmGatewayHealthResponse)
+async def get_llm_gateway_health(
+    request: Request,
+    _actor: Optional[PlatformPrincipalContext] = Depends(authorize_platform_superadmin),
+) -> LlmGatewayHealthResponse:
+    """Return live Redis circuit-breaker health status for platform LLM gateways."""
+    return await _collect_llm_gateway_health(request)
+
+
+@router.post("/llm-health/reset", response_model=LlmGatewayHealthResponse)
+async def reset_llm_gateway_health(
+    payload: ResetLlmGatewayHealthRequest,
+    request: Request,
+    _actor: Optional[PlatformPrincipalContext] = Depends(authorize_platform_superadmin),
+) -> LlmGatewayHealthResponse:
+    """Clear cooldown circuit-breaker state for one or all platform LLM gateways."""
+    tracker = getattr(request.app.state, "llm_gateway_health", None)
+    if tracker is None:
+        from saas_agent.agent_runtime.llm_gateway_health import get_llm_health_tracker
+
+        tracker = get_llm_health_tracker(request.app.state.settings)
+    cleared = await tracker.reset_health(channel_id=payload.channel_id)
+    resp = await _collect_llm_gateway_health(request)
     resp.cleared_count = cleared
     return resp

@@ -23,19 +23,24 @@ MIN_PRODUCTION_SUPERADMIN_PASSWORD_LENGTH = 12
 # loaded from environment variables or `.env` files.
 PLATFORM_GATEWAY_SETTING_KEYS: frozenset[str] = frozenset(
     {
-        # LLM (12)
+        # LLM (17)
         "default_model_provider",
         "default_model_name",
         "default_reasoning_effort",
         "default_reasoning_summary",
         "openai_api_base",
         "openai_api_key",
+        "openai_api_fallbacks",
         "google_api_base",
         "google_api_key",
+        "google_api_fallbacks",
         "anthropic_api_base",
         "anthropic_api_key",
+        "anthropic_api_fallbacks",
         "deepseek_api_base",
         "deepseek_api_key",
+        "deepseek_api_fallbacks",
+        "llm_gateway_cooldown_seconds",
         # Media (14)
         "image_gateway_base_url",
         "image_gateway_api_key",
@@ -294,12 +299,17 @@ class Settings(BaseSettings):
     # Default Platform LLM API Keys & Base URLs
     google_api_key: Optional[str] = None
     google_api_base: Optional[str] = None
+    google_api_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     openai_api_key: Optional[str] = None
     openai_api_base: Optional[str] = None
+    openai_api_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     anthropic_api_key: Optional[str] = None
     anthropic_api_base: Optional[str] = None
+    anthropic_api_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     deepseek_api_key: Optional[str] = None
     deepseek_api_base: Optional[str] = None
+    deepseek_api_fallbacks: list[dict[str, Any]] = Field(default_factory=list)
+    llm_gateway_cooldown_seconds: int = 60
     default_model_provider: str = "gemini"
     default_model_name: str = "gemini-2.5-flash"
     # Monotonic runtime counter bumped whenever DB-managed platform gateway settings reload.

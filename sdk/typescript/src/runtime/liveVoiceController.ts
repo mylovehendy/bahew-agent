@@ -71,6 +71,9 @@ export interface LiveVoiceUiState {
   liveArchitecture: string | null;
   audioTransport: string | null;
   interactionStatus: string | null;
+  lastTurnCompleteReason: string | null;
+  lastUsage: JsonObject | null;
+  lastVideoFrame: JsonObject | null;
   resumptionHandle: string | null;
   goAwayWarning: boolean;
   isMuted: boolean;
@@ -144,6 +147,9 @@ export class LiveVoiceSessionController {
       liveArchitecture: null,
       audioTransport: null,
       interactionStatus: null,
+      lastTurnCompleteReason: null,
+      lastUsage: null,
+      lastVideoFrame: null,
       resumptionHandle: null,
       goAwayWarning: false,
       isMuted: this.isMuted.value,
@@ -198,6 +204,9 @@ export class LiveVoiceSessionController {
       liveArchitecture: null,
       audioTransport: null,
       interactionStatus: null,
+      lastTurnCompleteReason: null,
+      lastUsage: null,
+      lastVideoFrame: null,
       resumptionHandle: handle,
       goAwayWarning: false,
       isMuted: this.isMuted.value,
@@ -453,7 +462,8 @@ export class LiveVoiceSessionController {
             break;
           }
 
-          case "adk_live_turn_complete":
+          case "adk_live_turn_complete": {
+            const reason = asStr(payload?.turn_complete_reason);
             this.stateStore.update((cur) => {
               const stillWorking = cur.interactionStatus === "IN_PROGRESS";
               return {
@@ -461,8 +471,22 @@ export class LiveVoiceSessionController {
                 phase: stillWorking ? cur.phase : LiveVoicePhase.LISTENING,
                 activeToolName: stillWorking ? cur.activeToolName : null,
                 interactionStatus: stillWorking ? cur.interactionStatus : null,
+                lastTurnCompleteReason: reason ?? cur.lastTurnCompleteReason,
               };
             });
+            break;
+          }
+
+          case "adk_live_usage":
+            if (payload) {
+              this.stateStore.update((cur) => ({ ...cur, lastUsage: { ...payload } }));
+            }
+            break;
+
+          case "adk_live_video":
+            if (payload) {
+              this.stateStore.update((cur) => ({ ...cur, lastVideoFrame: { ...payload } }));
+            }
             break;
 
           case "adk_live_session_resumption": {

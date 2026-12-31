@@ -339,7 +339,8 @@ src/saas_agent/
 │   ├── oauth_negotiation.py      # OAuth 2.0 三阶段凭据协商与服务端 Token 刷新 (对接 BaseCredentialService)
 │   ├── a2a_server.py             # A2A AgentCardBuilder 与 JSON-RPC 2.0 Server (message/send, message/stream, tasks/*)
 │   ├── eval_optimizer.py         # ADK LocalEvalService 多指标评估与 GridSearch / Prompt 优化器
-│   ├── model_router.py           # Gemini / LiteLLM / FallbackModel / CascadeLive 多模型路由与 DeterministicMockLlm
+│   ├── model_router.py           # Gemini / LiteLLM / ResilientGatewayLlm / FallbackModel / CascadeLive 多模型路由与 DeterministicMockLlm
+│   ├── llm_gateway_health.py     # LLM 多网关容灾健康跟踪、Redis 短时熔断冷却与错误分类
 │   ├── realtime_llm_adapter.py   # OpenAI Realtime & Qwen Omni Realtime (DashScope) ADK BaseLlm 适配器
 │   ├── openai_responses_adapter.py # OpenAI Responses API 适配（Provider 原生工具、引用、流式）
 │   ├── provider_tools.py         # Provider 原生工具统一抽象 ProviderNativeTool 与转换注册表
@@ -348,6 +349,7 @@ src/saas_agent/
 │   └── mcp_skills.py             # 原生 ADK McpToolset / SkillToolset / OpenAPIToolset / EnvironmentToolset / ToolboxToolset
 ├── event_engine/
 │   ├── sanitizer.py              # AGUIEventSanitizer (官方协议校验与隐藏思考过滤)
+│   ├── invariants.py             # RunStreamInvariantMonitor (流式运行期不变量探针与 Prometheus 告警)
 │   ├── event_store.py            # EventEngine (单调序号 seq、PG 持久化、Redis Streams 重放与订阅)
 │   └── webhooks.py               # HMAC 签名 Webhook 投递、退避重试与投递审计
 ├── memory_engine/

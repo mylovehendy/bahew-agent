@@ -104,3 +104,5 @@ await ws.live_start(audio_transport="binary")
 await ws.live_input_binary_pcm(live_id, pcm_bytes, sample_rate_hz=16_000)
 ```
 Use `LiveVoiceSessionController` to bind any `LiveAudioEngine` implementation with automatic barge-in flush, captions (`append`/`replace`), and session resumption handles.
+It also tracks `last_turn_complete_reason` (from `adk_live_turn_complete`), `last_usage` (from `adk_live_usage`), and ephemeral `last_video_frame` (from `adk_live_video`).
+In standard streaming runs, `AguiEventReducer` folds `adk_tool_display_names` into `RunUiState.tool_display_names` and `ToolCallState.display_name`, and folds `provider_native_tool_progress` / `provider_native_tool_result` (excluding `annotation` progress events) into `RunUiState.provider_native_tools` (`list[ProviderNativeToolState]`). Real-time native-tool lifecycle updates are also bridged to `ACTIVITY_SNAPSHOT(activity_type="PROGRESS")` with `content["phase"] == "provider_native_tool"` (available via `RunUiState.progress_activities`).

@@ -284,6 +284,16 @@ def _parse_usage_metadata_counts(usage: Any) -> tuple[int, int, int, Optional[in
     return prompt_toks, output_toks, total_toks, reasoning_toks, cached_toks
 
 
+def _extract_cache_write_token_count(source: Any, usage: Any = None) -> Optional[int]:
+    """Extract cache-write token count from an ADK `LlmResponse`/`Event` or `usage_metadata`."""
+    raw = getattr(source, "cache_creation_token_count", None) if source is not None else None
+    if raw is None and usage is not None:
+        raw = getattr(usage, "cache_creation_input_tokens", None)
+    if raw is None and usage is not None:
+        raw = getattr(usage, "cache_creation_token_count", None)
+    return int(raw) if raw is not None else None
+
+
 @dataclass
 class CompactionUsageEntry:
     """Token usage breakdown for a single context compaction summarization call."""
@@ -295,6 +305,7 @@ class CompactionUsageEntry:
     total_tokens: int
     reasoning_tokens: Optional[int] = None
     cached_input_tokens: Optional[int] = None
+    cache_write_input_tokens: Optional[int] = None
 
 
 @dataclass
@@ -307,6 +318,7 @@ class TokenUsageTotals:
     model_calls: int = 0
     reasoning_tokens: Optional[int] = None
     cached_input_tokens: Optional[int] = None
+    cache_write_input_tokens: Optional[int] = None
     provider_tool_usage: dict[str, int] = field(default_factory=dict)
     compaction_calls: int = 0
     compaction_prompt_tokens: int = 0
@@ -321,15 +333,23 @@ class TokenUsageTotals:
         is_compaction: bool = False,
         model_provider: str = "",
         model_name: str = "",
+        cache_write_tokens: Optional[int] = None,
     ) -> tuple[int, int, int]:
         """Accumulate `usage_metadata` into Run totals (and compaction ledger when applicable)."""
         prompt_toks, output_toks, total_toks, reasoning_toks, cached_toks = (
             _parse_usage_metadata_counts(usage)
         )
+        eff_cache_write = (
+            int(cache_write_tokens)
+            if cache_write_tokens is not None
+            else _extract_cache_write_token_count(None, usage)
+        )
         if reasoning_toks is not None:
             self.reasoning_tokens = (self.reasoning_tokens or 0) + reasoning_toks
         if cached_toks is not None:
             self.cached_input_tokens = (self.cached_input_tokens or 0) + cached_toks
+        if eff_cache_write is not None:
+            self.cache_write_input_tokens = (self.cache_write_input_tokens or 0) + eff_cache_write
         if prompt_toks > 0 or output_toks > 0 or total_toks > 0:
             self.prompt_tokens += prompt_toks
             self.completion_tokens += output_toks
@@ -349,6 +369,7 @@ class TokenUsageTotals:
                         total_tokens=total_toks,
                         reasoning_tokens=reasoning_toks,
                         cached_input_tokens=cached_toks,
+                        cache_write_input_tokens=eff_cache_write,
                     )
                 )
         return prompt_toks, output_toks, total_toks
@@ -844,6 +865,11 @@ class SaasLlmEventSummarizer(LlmEventSummarizer):
 
         duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
         usage = getattr(compaction_event, "usage_metadata", None) if compaction_event is not None else None
+        cache_write_toks = (
+            _extract_cache_write_token_count(compaction_event, usage)
+            if compaction_event is not None
+            else None
+        )
         p_toks, o_toks, t_toks = (0, 0, 0)
         if usage is not None:
             if observer is not None and observer.usage_totals is not None:
@@ -852,6 +878,7 @@ class SaasLlmEventSummarizer(LlmEventSummarizer):
                     is_compaction=True,
                     model_provider=self._model_provider,
                     model_name=model_label,
+                    cache_write_tokens=cache_write_toks,
                 )
             else:
                 p_toks, o_toks, t_toks, _, _ = _parse_usage_metadata_counts(usage)
@@ -937,8 +964,13 @@ class UsageMeteringPlugin(BasePlugin):
         self._llm_call_starts.setdefault((branch, agent_name), []).append(time.perf_counter())
         return None
 
-    def _accumulate_usage_metadata(self, usage: Any) -> None:
-        self.totals.accumulate_usage(usage)
+    def _accumulate_usage_metadata(
+        self,
+        usage: Any,
+        *,
+        cache_write_tokens: Optional[int] = None,
+    ) -> None:
+        self.totals.accumulate_usage(usage, cache_write_tokens=cache_write_tokens)
 
     async def after_model_callback(
         self,
@@ -958,7 +990,8 @@ class UsageMeteringPlugin(BasePlugin):
         starts = self._llm_call_starts.get((branch, agent_name))
         duration_ms = round((time.perf_counter() - starts.pop(0)) * 1000.0, 1) if starts else None
         usage = getattr(llm_response, "usage_metadata", None)
-        self._accumulate_usage_metadata(usage)
+        cache_write_toks = _extract_cache_write_token_count(llm_response, usage)
+        self._accumulate_usage_metadata(usage, cache_write_tokens=cache_write_toks)
         if usage is not None or duration_ms is not None:
             p_toks = int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0
             c_toks = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0
@@ -984,6 +1017,8 @@ class UsageMeteringPlugin(BasePlugin):
                     span.set_attribute("saas.llm.last_duration_ms", duration_ms)
                 span.set_attribute("saas.llm.last_prompt_tokens", p_toks)
                 span.set_attribute("saas.llm.last_cached_tokens", cached_toks)
+                if cache_write_toks is not None:
+                    span.set_attribute("saas.llm.last_cache_write_tokens", cache_write_toks)
                 span.set_attribute("saas.llm.last_reasoning_tokens", r_toks)
                 span.set_attribute("gen_ai.usage.input_tokens", p_toks)
                 span.set_attribute("gen_ai.usage.output_tokens", c_toks + r_toks)
@@ -1014,7 +1049,10 @@ class UsageMeteringPlugin(BasePlugin):
         if ev_id in self._counted_live_event_ids:
             return None
         self._counted_live_event_ids.add(ev_id)
-        self._accumulate_usage_metadata(usage)
+        self._accumulate_usage_metadata(
+            usage,
+            cache_write_tokens=_extract_cache_write_token_count(event, usage),
+        )
         return None
 
     async def on_agent_error_callback(
@@ -1413,12 +1451,18 @@ class AguiProtocolBridgePlugin(BasePlugin):
             elapsed_s = max(1, int(round(now - entry["started_at"])))
             phase = str(entry.get("phase") or "llm_generating")
             wait_prefix = str(entry.get("wait_message") or "Waiting for model response")
-            content: dict[str, Any] = {
-                "phase": phase,
-                "status": "in_progress",
-                "message": f"{wait_prefix} ({elapsed_s}s)...",
-                "elapsedSeconds": round(now - entry["started_at"], 1),
-            }
+            content: dict[str, Any] = {}
+            extra_content = entry.get("extra_content")
+            if isinstance(extra_content, dict):
+                content.update(extra_content)
+            content.update(
+                {
+                    "phase": phase,
+                    "status": "in_progress",
+                    "message": f"{wait_prefix} ({elapsed_s}s)...",
+                    "elapsedSeconds": round(now - entry["started_at"], 1),
+                }
+            )
             if entry.get("agent_name"):
                 content["agent"] = entry["agent_name"]
             if entry.get("model"):
@@ -1434,6 +1478,43 @@ class AguiProtocolBridgePlugin(BasePlugin):
                 kwargs["subagent_run_id"] = entry["subagent_run_id"]
             emitted.append(ActivitySnapshotEvent(**kwargs))
         return emitted
+
+    def sync_provider_native_progress(
+        self,
+        *,
+        content: dict[str, Any],
+        subagent_run_id: Optional[str] = None,
+    ) -> ActivitySnapshotEvent:
+        """Emit a `PROGRESS` snapshot for a provider-native tool and align waiting heartbeats."""
+        entry = self._active_llm_calls.get(subagent_run_id or "__root__")
+        if entry is not None:
+            entry["last_heartbeat_at"] = time.monotonic()
+            if content.get("status") == "in_progress":
+                entry["phase"] = "provider_native_tool"
+                entry["wait_message"] = str(
+                    content.get("message") or "Running tool"
+                ).rstrip(".")
+                entry["extra_content"] = {
+                    k: v
+                    for k, v in content.items()
+                    if k not in ("phase", "status", "message", "elapsedSeconds")
+                }
+            else:
+                entry["phase"] = "llm_generating"
+                entry["wait_message"] = "Waiting for model response"
+                entry.pop("extra_content", None)
+
+        kwargs: dict[str, Any] = {
+            "type": EventType.ACTIVITY_SNAPSHOT,
+            "message_id": self._progress_msg_id_for(subagent_run_id),
+            "activity_type": "PROGRESS",
+            "content": dict(content),
+            "replace": True,
+        }
+        if subagent_run_id is not None:
+            kwargs["subagent_run_id"] = subagent_run_id
+        self._progress_emitted = True
+        return ActivitySnapshotEvent(**kwargs)
 
     async def on_compaction_started(
         self,
@@ -1509,6 +1590,7 @@ class AguiProtocolBridgePlugin(BasePlugin):
         agent_name: Optional[str] = None,
         model: Optional[str] = None,
         tool_name: Optional[str] = None,
+        tool_title: Optional[str] = None,
         subagent_run_id: Optional[str] = None,
     ) -> None:
         content: dict[str, Any] = {
@@ -1522,6 +1604,8 @@ class AguiProtocolBridgePlugin(BasePlugin):
             content["model"] = model
         if tool_name:
             content["tool"] = tool_name
+        if tool_title:
+            content["toolTitle"] = tool_title
         kwargs: dict[str, Any] = {
             "type": EventType.ACTIVITY_SNAPSHOT,
             "message_id": self._progress_msg_id_for(subagent_run_id),
@@ -1711,6 +1795,8 @@ class AguiProtocolBridgePlugin(BasePlugin):
             branch=branch,
         )
         tool_name = getattr(tool, "name", None) or "tool"
+        raw_tool_title = getattr(tool, "title", None)
+        tool_title = raw_tool_title.strip() if isinstance(raw_tool_title, str) and raw_tool_title.strip() else None
         if self._is_cacheable_readonly_tool(tool_name):
             cache_key = self._tool_cache_key(tool_name, tool_args)
             cached = self._readonly_tool_cache.get(cache_key)
@@ -1721,6 +1807,7 @@ class AguiProtocolBridgePlugin(BasePlugin):
                     message=f"Tool '{tool_name}' completed (cached)",
                     agent_name=agent_name,
                     tool_name=tool_name,
+                    tool_title=tool_title,
                     subagent_run_id=sub_id,
                 )
                 return copy.deepcopy(cached)
@@ -1750,6 +1837,7 @@ class AguiProtocolBridgePlugin(BasePlugin):
             message=f"Executing tool '{tool_name}'...",
             agent_name=agent_name,
             tool_name=tool_name,
+            tool_title=tool_title,
             subagent_run_id=sub_id,
         )
         return None
@@ -1780,6 +1868,8 @@ class AguiProtocolBridgePlugin(BasePlugin):
             sbx_binding.pending_events.clear()
         _ACTIVE_TOOL_SUBAGENT_ID.set(None)
         tool_name = getattr(tool, "name", None) or "tool"
+        raw_tool_title = getattr(tool, "title", None)
+        tool_title = raw_tool_title.strip() if isinstance(raw_tool_title, str) and raw_tool_title.strip() else None
         if (
             self._is_cacheable_readonly_tool(tool_name)
             and isinstance(result, dict)
@@ -1793,6 +1883,7 @@ class AguiProtocolBridgePlugin(BasePlugin):
             message=f"Tool '{tool_name}' completed",
             agent_name=agent_name,
             tool_name=tool_name,
+            tool_title=tool_title,
             subagent_run_id=sub_id,
         )
         return None
@@ -1824,12 +1915,15 @@ class AguiProtocolBridgePlugin(BasePlugin):
             sbx_binding.pending_events.clear()
         _ACTIVE_TOOL_SUBAGENT_ID.set(None)
         tool_name = getattr(tool, "name", None) or "tool"
+        raw_tool_title = getattr(tool, "title", None)
+        tool_title = raw_tool_title.strip() if isinstance(raw_tool_title, str) and raw_tool_title.strip() else None
         await self._emit_progress(
             phase="tool_failed",
             status="error",
             message=f"Tool '{tool_name}' failed",
             agent_name=agent_name,
             tool_name=tool_name,
+            tool_title=tool_title,
             subagent_run_id=sub_id,
         )
         return None

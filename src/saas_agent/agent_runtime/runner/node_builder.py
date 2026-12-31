@@ -496,6 +496,7 @@ class _NodeBuilderMixin:
         root_agent_model: AgentModel,
         api_key: Optional[str] = None,
         api_base: Optional[str] = None,
+        gateway_endpoints: Optional[Sequence[Any]] = None,
     ) -> LlmAgent:
         """Build an isolated, non-cached single-turn `LlmAgent` for dynamic `spawn_subagent` execution."""
         node_cfg = node_spec.to_runtime_cfg()
@@ -509,6 +510,7 @@ class _NodeBuilderMixin:
             fallback_models=node_spec.fallback_models,
             fallback_retriable_status_codes=node_spec.fallback_retriable_status_codes,
             model_config=node_spec.model_config_overrides,
+            gateway_endpoints=gateway_endpoints,
             settings=self._settings,
         )
         node_tools = self._build_node_tools_and_skills(

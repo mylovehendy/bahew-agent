@@ -246,10 +246,14 @@ export interface CredentialRecord {
   id: string;
   app_id: string;
   provider: string;
+  name?: string | null;
+  priority?: number;
+  model_map?: Record<string, string>;
   masked_api_key: string;
   api_base?: string | null;
   allowed_models: string[];
   is_active: boolean;
+  health?: LlmGatewayHealthItem | null;
   created_at: string;
   updated_at: string;
 }
@@ -561,6 +565,26 @@ export interface MediaGatewayHealthItem {
 export interface MediaGatewayHealthResponse {
   cooldown_seconds: number;
   items: MediaGatewayHealthItem[];
+  cleared_count?: number | null;
+}
+
+export interface LlmGatewayHealthItem {
+  channel_id: string;
+  family?: "openai" | "gemini" | "anthropic" | "deepseek" | string;
+  name?: string;
+  source?: "platform_primary" | "platform_fallback" | string;
+  fallback_id?: string | null;
+  enabled?: boolean;
+  status: "healthy" | "cooldown";
+  cooldown_remaining_seconds: number;
+  fail_count: number;
+  failed_at?: string | null;
+  last_error?: string | null;
+}
+
+export interface LlmGatewayHealthResponse {
+  cooldown_seconds: number;
+  items: LlmGatewayHealthItem[];
   cleared_count?: number | null;
 }
 

@@ -1,4 +1,4 @@
-<!-- reviewed-through: 2026-12-29 -->
+<!-- reviewed-through: 2026-12-31 -->
 # 从已完成工作中得到的教训
 
 本项目的代码主要由 AI 编写、测试和修订。每当一项已经完成的工作需要返工
@@ -118,6 +118,11 @@
 - 原因：ADK `EvaluationGenerator._generate_inferences_from_root_agent` 默认使用 `StreamingMode.NONE`（`stream=False`），部分 Responses 中转账号池会以 `openai.BadRequestError: Error code: 400 - No available accounts` 拒绝带工具/指令的非流式请求，而同一请求 `stream=True` 正常返回；同时 `eval_optimizer.py` 未将上游 `openai.APIError` / `httpx.HTTPError` / `google.genai.errors.APIError` 转为结构化 `UpstreamServiceError`，导致 `/evaluate` 直接返回无结构的 `500 Internal Server Error`。注意上游鉴权错误必须映射为 `502`（而非 `401`），避免管理后台 `apiClient.ts` 误判为 SaaS JWT 过期。
 - 证据：`src/saas_agent/agent_runtime/openai_responses_adapter.py`（`_should_fallback_non_stream_to_stream`、`_SaasOpenAIResponsesMixin.generate_content_async`）、`src/saas_agent/agent_runtime/eval_optimizer.py`（`_translate_upstream_llm_error`）、`src/saas_agent/domain/exceptions.py`（`UpstreamServiceError`）、`src/saas_agent/main.py`（`_handle_upstream_service_error`）与回归测试 `tests/phase3/test_openai_responses_native_tools.py::test_non_stream_falls_back_to_streaming_on_no_available_accounts_and_stream_required`、`tests/phase3/test_eval_optimize_byok.py::test_evaluate_and_optimize_translate_upstream_llm_errors_to_structured_5xx`（线上 `POST /v1/agents/be7b3505-43fe-426b-b9e2-68104e9f855c/evaluate` 500 排查现场）。
 - 出现：1 天（2026-12-21）。
+
+**跨层流式与实时事件能力必须通过真实 ADK `Runner` / `BaseLlmFlow` + `AGUIEventSanitizer` 垂直切片测试验证中间事件时序与无副作用，禁止仅靠两端 `SimpleNamespace` 孤立单测或仅断言终态事件交付。**
+- 原因：`SaasOpenAIResponsesLlm` 曾为 `provider_native_stream_event` 与未附着 `parts` 的 `saas_streaming_fc` 尾帧构造 `content=None` 的 `partial=True` `LlmResponse`，被 ADK `BaseLlmFlow._postprocess_async` 静默丢弃（直到 `response.completed` 才一次性到达终态 `provider_native_tool_result`）；而原有测试直接调用 `llm.generate_content_async` 并手造 `SimpleNamespace` 调 `_extract_adk_supplemental_agui_events`，唯一的 `run_agui_stream` 用例也只断言了终态结果，导致拼缝故障长期潜伏。
+- 证据：`src/saas_agent/agent_runtime/openai_responses_adapter.py`（`_SaasStreamAccumulator.process_event`、`_extract_native_item_summary_fields`）、`src/saas_agent/agent_runtime/runner/event_helpers.py`（`ProviderNativeStreamTracker`、`build_provider_native_progress_activity_content`）、`src/saas_agent/agent_runtime/plugins.py`（`AguiProtocolBridgePlugin.sync_provider_native_progress`）、`src/saas_agent/agent_runtime/runner/stream_executor.py`、`src/saas_agent/event_engine/invariants.py`（`RunStreamInvariantMonitor`）与回归测试 `tests/phase3/test_openai_responses_native_tools.py::test_runner_e2e_streams_native_tool_progress_and_activity_snapshot_before_text`、`test_runner_e2e_emits_openai_function_call_end_before_final_response`、`test_gemini_partial_native_tool_tracker_deduplicates_and_bridges`、`tests/phase3/test_streaming_seam_invariants.py`（2026-12-31 `web_search` 20s 后一次性到达排查现场）。
+- 出现：1 天（2026-12-31）。
 
 ## 应用隔离、安全与数据
 

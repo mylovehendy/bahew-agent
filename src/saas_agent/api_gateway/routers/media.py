@@ -1284,11 +1284,14 @@ async def app_probe_media_gateway(
     if (not api_base or not api_key) and cred_prov:
         async with db_manager.session(app_id=principal.app_id) as db_session:
             cred_row = await db_session.scalar(
-                select(AppCredentialModel).where(
+                select(AppCredentialModel)
+                .where(
                     AppCredentialModel.app_id == principal.app_id,
                     AppCredentialModel.provider == cred_prov,
                     AppCredentialModel.is_active.is_(True),
                 )
+                .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                .limit(1)
             )
             if cred_row is not None:
                 if not api_key:
@@ -1329,11 +1332,14 @@ async def app_sync_openai_image_models(
     if not api_key or not api_base:
         async with db_manager.session(app_id=principal.app_id) as db_session:
             cred_row = await db_session.scalar(
-                select(AppCredentialModel).where(
+                select(AppCredentialModel)
+                .where(
                     AppCredentialModel.app_id == principal.app_id,
                     AppCredentialModel.provider == cred_prov,
                     AppCredentialModel.is_active.is_(True),
                 )
+                .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                .limit(1)
             )
             if cred_row is not None:
                 if not api_key:

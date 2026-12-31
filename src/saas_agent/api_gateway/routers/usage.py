@@ -72,6 +72,11 @@ RUN_TTFT_SECONDS = Histogram(
     "Time to first visible token or reasoning chunk for Agent Runs in seconds",
     ["model_provider"],
 )
+STREAM_INVARIANT_VIOLATIONS_TOTAL = Counter(
+    "saas_agent_stream_invariant_violations_total",
+    "Total runtime streaming invariant anomalies detected during Agent Runs",
+    ["model_provider", "invariant"],
+)
 
 
 @router.get("/v1/usage/summary")

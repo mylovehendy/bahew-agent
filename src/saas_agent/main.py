@@ -117,6 +117,13 @@ async def init_database_schemas(db_manager: DatabaseManager) -> None:
             "DROP INDEX IF EXISTS public.uq_media_gateway_bindings_app",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_media_gateway_bindings_global_v2 ON public.media_gateway_bindings (model_key, gateway_provider, upstream_model_name, COALESCE(api_base, ''), COALESCE(credential_provider, '')) WHERE app_id IS NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_media_gateway_bindings_app_v2 ON public.media_gateway_bindings (app_id, model_key, gateway_provider, upstream_model_name, COALESCE(api_base, ''), COALESCE(credential_provider, '')) WHERE app_id IS NOT NULL",
+            "ALTER TABLE public.app_credentials ADD COLUMN IF NOT EXISTS name VARCHAR(80)",
+            "ALTER TABLE public.app_credentials ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100",
+            "ALTER TABLE public.app_credentials ADD COLUMN IF NOT EXISTS model_map JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE public.app_credentials DROP CONSTRAINT IF EXISTS uq_app_credentials_provider",
+            "DROP INDEX IF EXISTS public.uq_app_credentials_provider",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_app_credentials_provider_v2 ON public.app_credentials (app_id, provider, COALESCE(api_base, ''), COALESCE(name, ''))",
+            "CREATE INDEX IF NOT EXISTS idx_app_credentials_app_provider_priority ON public.app_credentials (app_id, provider, priority, created_at)",
             "ALTER TABLE agents ALTER COLUMN memory_enabled SET DEFAULT TRUE",
             "ALTER TABLE platform_users ADD COLUMN IF NOT EXISTS canonical_email VARCHAR(255)",
             "ALTER TABLE platform_users ADD COLUMN IF NOT EXISTS trial_credit_claimed_at TIMESTAMPTZ",
@@ -338,8 +345,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings=settings,
     )
 
+    from saas_agent.agent_runtime.llm_gateway_health import (
+        LlmGatewayHealthTracker,
+        register_llm_health_tracker,
+        unregister_llm_health_tracker,
+    )
+
+    llm_gateway_health = LlmGatewayHealthTracker(
+        redis_manager=redis_manager,
+        settings=settings,
+    )
+    register_llm_health_tracker(settings, llm_gateway_health)
+
     app.state.db_manager = db_manager
     app.state.redis_manager = redis_manager
+    app.state.llm_gateway_health = llm_gateway_health
     app.state.email_sender = email_sender
     app.state.session_adapter = session_adapter
     app.state.memory_service = memory_service
@@ -392,6 +412,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             sandbox_manager.start_reaper()
         yield
     finally:
+        unregister_llm_health_tracker(settings)
         await recovery_manager.stop()
         await cors_manager.stop_reload_listener()
         await platform_gateway_config.stop_reload_listener()

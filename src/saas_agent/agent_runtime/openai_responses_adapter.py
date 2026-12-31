@@ -649,6 +649,71 @@ def _response_to_llm_response_saas(
     return llm_response
 
 
+def _extract_native_item_summary_fields(
+    tool_type: str,
+    item_dict: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Extract normalized top-level summary fields for streaming native-tool payloads."""
+    summary: dict[str, Any] = {}
+    item_id = item_dict.get("id")
+    if item_id:
+        summary["call_id"] = item_id
+    status = item_dict.get("status")
+    if status:
+        summary["status"] = status
+
+    if tool_type == "web_search":
+        raw_action = item_dict.get("action")
+        if isinstance(raw_action, Mapping):
+            action_dict = _to_dict(raw_action)
+            summary["action"] = action_dict
+            queries: list[str] = []
+            q_single = action_dict.get("query")
+            if isinstance(q_single, str) and q_single.strip():
+                queries.append(q_single.strip())
+            for q in action_dict.get("queries") or ():
+                if isinstance(q, str) and q.strip() and q.strip() not in queries:
+                    queries.append(q.strip())
+            if queries:
+                summary["query"] = queries[0]
+                summary["queries"] = queries
+            sources: list[dict[str, Any]] = []
+            for src in action_dict.get("sources") or ():
+                if isinstance(src, Mapping) and src.get("url"):
+                    entry: dict[str, Any] = {"url": str(src["url"])}
+                    if src.get("title"):
+                        entry["title"] = str(src["title"])
+                    sources.append(entry)
+            if sources:
+                summary["sources"] = sources
+    elif tool_type == "file_search":
+        raw_queries = item_dict.get("queries")
+        if isinstance(raw_queries, list):
+            queries = [str(q).strip() for q in raw_queries if isinstance(q, str) and q.strip()]
+            if queries:
+                summary["query"] = queries[0]
+                summary["queries"] = queries
+        raw_results = item_dict.get("results")
+        if isinstance(raw_results, list) and raw_results:
+            summary["results"] = [_to_dict(r) for r in raw_results]
+    elif tool_type == "code_interpreter":
+        for field in ("container_id", "code"):
+            val = item_dict.get(field)
+            if val is not None:
+                summary[field] = val
+        raw_outputs = item_dict.get("outputs")
+        if isinstance(raw_outputs, list) and raw_outputs:
+            summary["outputs"] = [_to_dict(o) for o in raw_outputs]
+    elif tool_type in ("remote_mcp", "remote_mcp_list_tools", "mcp_approval_request"):
+        for field in ("server_label", "name", "arguments", "output", "error"):
+            val = item_dict.get(field)
+            if val is not None:
+                summary[field] = val
+        if tool_type == "mcp_approval_request" and item_dict.get("id"):
+            summary["approval_request_id"] = item_dict["id"]
+    return summary
+
+
 class _SaasStreamAccumulator(_StreamAccumulator):
     """Extends ADK's ``_StreamAccumulator`` with server-side native tool & annotation events."""
 
@@ -676,10 +741,15 @@ class _SaasStreamAccumulator(_StreamAccumulator):
                 "output_index",
                 "content_index",
                 "annotation_index",
+                "status",
+                "partial_image_b64",
+                "partial_image_index",
             ):
                 val = _get_value(event, field)
                 if val is not None:
                     payload[field] = val
+            if "item_id" in payload:
+                payload["call_id"] = payload["item_id"]
             delta = _get_value(event, "delta")
             if delta is not None:
                 payload["delta"] = delta
@@ -689,6 +759,14 @@ class _SaasStreamAccumulator(_StreamAccumulator):
             arguments = _get_value(event, "arguments")
             if arguments is not None:
                 payload["arguments"] = arguments
+            action = _get_value(event, "action")
+            if action is not None:
+                action_dict = _to_dict(action)
+                if isinstance(action_dict, Mapping):
+                    for k, v in _extract_native_item_summary_fields(
+                        tool_type, {"action": action_dict}
+                    ).items():
+                        payload.setdefault(k, v)
             annotation = _get_value(event, "annotation")
             if annotation is not None:
                 ann_dict = _to_dict(annotation)
@@ -697,6 +775,7 @@ class _SaasStreamAccumulator(_StreamAccumulator):
             responses.append(
                 LlmResponse(
                     partial=True,
+                    content=types.Content(role="model", parts=[]),
                     model_version=self.model,
                     interaction_id=self.response_id,
                     custom_metadata={"provider_native_stream_event": payload},
@@ -766,6 +845,7 @@ class _SaasStreamAccumulator(_StreamAccumulator):
                 responses.append(
                     LlmResponse(
                         partial=True,
+                        content=types.Content(role="model", parts=[]),
                         model_version=self.model,
                         interaction_id=self.response_id,
                         custom_metadata={"saas_streaming_fc": fc_stream_meta},
@@ -778,18 +858,22 @@ class _SaasStreamAccumulator(_StreamAccumulator):
             mapped_tool = _NATIVE_OUTPUT_ITEM_TYPE_MAP.get(item_type)
             if mapped_tool:
                 phase = "added" if event_type.endswith(".added") else "done"
+                item_dict = _to_dict(item)
                 payload = {
                     "tool_type": mapped_tool,
                     "phase": phase,
                     "event_type": event_type,
-                    "item": _to_dict(item),
+                    "item": item_dict,
                 }
+                if isinstance(item_dict, Mapping):
+                    payload.update(_extract_native_item_summary_fields(mapped_tool, item_dict))
                 output_index = _get_value(event, "output_index")
                 if output_index is not None:
                     payload["output_index"] = output_index
                 responses.append(
                     LlmResponse(
                         partial=True,
+                        content=types.Content(role="model", parts=[]),
                         model_version=self.model,
                         interaction_id=self.response_id,
                         custom_metadata={"provider_native_stream_event": payload},

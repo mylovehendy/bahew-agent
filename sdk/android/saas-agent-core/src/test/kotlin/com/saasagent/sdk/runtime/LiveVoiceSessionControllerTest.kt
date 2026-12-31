@@ -418,6 +418,55 @@ class LiveVoiceSessionControllerTest {
             ),
         )
         assertEquals(LiveVoicePhase.ERROR, controller.state.value.phase)
+
+        controller.handleServerMessage(
+            WsServerMessage.LiveAguiEventMessage(
+                liveId = "live_1",
+                runId = "run_1",
+                seq = 13L,
+                event = AguiEvent.Custom(
+                    name = "adk_live_turn_complete",
+                    value = buildJsonObject {
+                        put("turn_complete", true)
+                        put("turn_complete_reason", "RESPONSE_REJECTED")
+                    },
+                ),
+            ),
+        )
+        controller.handleServerMessage(
+            WsServerMessage.LiveAguiEventMessage(
+                liveId = "live_1",
+                runId = "run_1",
+                seq = 14L,
+                ephemeral = true,
+                event = AguiEvent.Custom(
+                    name = "adk_live_usage",
+                    value = buildJsonObject {
+                        put("prompt_tokens", 80)
+                        put("output_tokens", 40)
+                        put("total_tokens", 120)
+                    },
+                ),
+            ),
+        )
+        controller.handleServerMessage(
+            WsServerMessage.LiveAguiEventMessage(
+                liveId = "live_1",
+                runId = "run_1",
+                seq = 15L,
+                ephemeral = true,
+                event = AguiEvent.Custom(
+                    name = "adk_live_video",
+                    value = buildJsonObject {
+                        put("mime_type", "video/mp4")
+                        put("data_base64", "AAAA")
+                    },
+                ),
+            ),
+        )
+        assertEquals("RESPONSE_REJECTED", controller.state.value.lastTurnCompleteReason)
+        assertEquals("120", (controller.state.value.lastUsage?.get("total_tokens") as? JsonPrimitive)?.content)
+        assertEquals("video/mp4", (controller.state.value.lastVideoFrame?.get("mime_type") as? JsonPrimitive)?.content)
         assertEquals("SAFETY", controller.state.value.errorCode)
 
         // 11. Convenience helpers (no active WS returns false safely without throwing)

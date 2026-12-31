@@ -226,6 +226,9 @@ class _LiveRunnerMixin:
                 session_binding=session_binding,
                 include_live_events=True,
                 live_architecture=live_architecture,
+                streaming_function_call_arguments=bool(
+                    (agent_model.config or {}).get("streaming_function_call_arguments", True)
+                ),
                 on_finally=live_request_queue.close,
             ):
                 yield evt

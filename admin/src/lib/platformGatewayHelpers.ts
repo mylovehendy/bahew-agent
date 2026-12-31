@@ -221,12 +221,13 @@ export const GATEWAY_GROUPS: GatewayGroupDefinition[] = [
     id: "llm_defaults",
     category: "llm",
     title: "默认语言模型与推理策略",
-    subtitle: "应用未配置私有 BYOK 时使用的平台默认模型路由",
+    subtitle: "应用未配置私有 BYOK 时使用的平台默认模型路由与熔断冷却",
     keys: [
       "default_model_provider",
       "default_model_name",
       "default_reasoning_effort",
       "default_reasoning_summary",
+      "llm_gateway_cooldown_seconds",
     ],
     modelKey: "default_model_name",
     isPolicyCard: true,
@@ -235,8 +236,8 @@ export const GATEWAY_GROUPS: GatewayGroupDefinition[] = [
     id: "llm_openai",
     category: "llm",
     title: "OpenAI / 兼容网关",
-    subtitle: "Chat Completions、Responses 与通用 OpenAI 兼容中转",
-    keys: ["openai_api_base", "openai_api_key"],
+    subtitle: "Chat Completions、Responses 与多网关容灾备用池",
+    keys: ["openai_api_base", "openai_api_key", "openai_api_fallbacks"],
     primarySecretKey: "openai_api_key",
     baseUrlKey: "openai_api_base",
     probeTarget: "openai",
@@ -255,8 +256,8 @@ export const GATEWAY_GROUPS: GatewayGroupDefinition[] = [
     id: "llm_gemini",
     category: "llm",
     title: "Google Gemini 网关",
-    subtitle: "Gemini / Gemma 对话与 Live BIDI 实时多模态",
-    keys: ["google_api_base", "google_api_key"],
+    subtitle: "Gemini / Gemma 对话、Live BIDI 与多网关容灾备用池",
+    keys: ["google_api_base", "google_api_key", "google_api_fallbacks"],
     primarySecretKey: "google_api_key",
     baseUrlKey: "google_api_base",
     probeTarget: "gemini",
@@ -268,8 +269,8 @@ export const GATEWAY_GROUPS: GatewayGroupDefinition[] = [
     id: "llm_anthropic",
     category: "llm",
     title: "Anthropic Claude 网关",
-    subtitle: "Claude 原生 Messages API 与 LiteLLM 通道",
-    keys: ["anthropic_api_base", "anthropic_api_key"],
+    subtitle: "Claude 原生 Messages API、LiteLLM 与多网关容灾备用池",
+    keys: ["anthropic_api_base", "anthropic_api_key", "anthropic_api_fallbacks"],
     primarySecretKey: "anthropic_api_key",
     baseUrlKey: "anthropic_api_base",
     probeTarget: "anthropic",
@@ -281,8 +282,8 @@ export const GATEWAY_GROUPS: GatewayGroupDefinition[] = [
     id: "llm_deepseek",
     category: "llm",
     title: "DeepSeek 网关",
-    subtitle: "DeepSeek Chat 与 Reasoner 官方或代理网关",
-    keys: ["deepseek_api_base", "deepseek_api_key"],
+    subtitle: "DeepSeek Chat / Reasoner 与多网关容灾备用池",
+    keys: ["deepseek_api_base", "deepseek_api_key", "deepseek_api_fallbacks"],
     primarySecretKey: "deepseek_api_key",
     baseUrlKey: "deepseek_api_base",
     probeTarget: "deepseek",
@@ -518,7 +519,7 @@ export function cloneFallbackItemsToDrafts(
       return {
         id: String(item.id || ""),
         name: String(item.name || item.id || ""),
-        gateway_provider: String(item.gateway_provider || "openai_images"),
+        gateway_provider: String(item.gateway_provider ?? ""),
         api_base: String(item.api_base || ""),
         api_key: "",
         priority: Number(item.priority ?? 200),
@@ -764,6 +765,17 @@ export function checkDefaultProviderReadiness(
 ): DefaultProviderReadiness {
   const p = normalizeProviderName(provider);
   const hasKey = (k: string) => Boolean(itemsByKey[k]?.is_configured);
+  const hasEnabledFallback = (k: string) => {
+    const val = itemsByKey[k]?.value;
+    if (!Array.isArray(val)) return false;
+    return val.some(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        (entry as MediaFallbackGatewayItem).enabled !== false &&
+        Boolean((entry as MediaFallbackGatewayItem).has_api_key),
+    );
+  };
   const getBase = (k: string) =>
     typeof itemsByKey[k]?.value === "string"
       ? (itemsByKey[k].value as string).trim()
@@ -788,7 +800,7 @@ export function checkDefaultProviderReadiness(
   }
 
   if (p === "gemini" || p === "gemma") {
-    const ok = hasKey("google_api_key");
+    const ok = hasKey("google_api_key") || hasEnabledFallback("google_api_fallbacks");
     return {
       ready: ok,
       targetGroupId: "llm_gemini",
@@ -804,7 +816,7 @@ export function checkDefaultProviderReadiness(
     p === "azure_openai_responses" ||
     p === "openai_realtime"
   ) {
-    const ok = hasKey("openai_api_key");
+    const ok = hasKey("openai_api_key") || hasEnabledFallback("openai_api_fallbacks");
     return {
       ready: ok,
       targetGroupId: "llm_openai",
@@ -824,7 +836,7 @@ export function checkDefaultProviderReadiness(
   }
 
   if (p === "anthropic" || p === "anthropic_native") {
-    const ok = hasKey("anthropic_api_key");
+    const ok = hasKey("anthropic_api_key") || hasEnabledFallback("anthropic_api_fallbacks");
     return {
       ready: ok,
       targetGroupId: "llm_anthropic",
@@ -837,7 +849,10 @@ export function checkDefaultProviderReadiness(
     const viaOpenAiBase =
       hasKey("openai_api_key") &&
       getBase("openai_api_base").toLowerCase().includes("deepseek");
-    const ok = hasKey("deepseek_api_key") || viaOpenAiBase;
+    const ok =
+      hasKey("deepseek_api_key") ||
+      viaOpenAiBase ||
+      hasEnabledFallback("deepseek_api_fallbacks");
     return {
       ready: ok,
       targetGroupId: "llm_deepseek",
@@ -851,7 +866,9 @@ export function checkDefaultProviderReadiness(
   }
 
   // Fallback mirrors model_router.py::platform_has_provider_key
-  const ok = hasKey("openai_api_key") && Boolean(getBase("openai_api_base"));
+  const ok =
+    (hasKey("openai_api_key") && Boolean(getBase("openai_api_base"))) ||
+    hasEnabledFallback("openai_api_fallbacks");
   return {
     ready: ok,
     targetGroupId: "llm_openai",
@@ -989,12 +1006,19 @@ export function evaluateGatewayGroupStatus(
     };
   }
 
-  if (group.id === "media_image" || group.id === "media_video") {
+  const fallbackKeyByGroupId: Record<string, string> = {
+    media_image: "image_gateway_fallbacks",
+    media_video: "video_gateway_fallbacks",
+    llm_openai: "openai_api_fallbacks",
+    llm_gemini: "google_api_fallbacks",
+    llm_anthropic: "anthropic_api_fallbacks",
+    llm_deepseek: "deepseek_api_fallbacks",
+  };
+  if (fallbackKeyByGroupId[group.id]) {
     const primaryConfigured = Boolean(
       group.primarySecretKey && itemsByKey[group.primarySecretKey]?.is_configured,
     );
-    const fbKey =
-      group.id === "media_image" ? "image_gateway_fallbacks" : "video_gateway_fallbacks";
+    const fbKey = fallbackKeyByGroupId[group.id];
     const fbList = Array.isArray(itemsByKey[fbKey]?.value)
       ? (itemsByKey[fbKey].value as MediaFallbackGatewayItem[])
       : [];

@@ -18,6 +18,7 @@ from saas_agent_sdk.runtime.pcm_audio_meter import PcmAudioMeter
 from saas_agent_sdk.runtime.reducer import (
     ActivitySurfaceState,
     AguiEventReducer,
+    ProviderNativeToolState,
     RunPhase,
     RunUiState,
     StreamingReasoningMessage,
@@ -52,6 +53,7 @@ __all__ = [
     "LiveVoiceSessionController",
     "LiveVoiceUiState",
     "PcmAudioMeter",
+    "ProviderNativeToolState",
     "ResiliencePolicy",
     "ResilientRunController",
     "RunCheckpoint",

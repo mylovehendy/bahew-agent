@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   A2uiProtocolConstants,
@@ -213,4 +216,179 @@ test("A2uiSurfaceEngine reduces v1.0/v0.9 operations, strips inline tags, and re
     { version: "1.0", deleteSurface: { surfaceId: "week_review_w49" } },
   ]);
   assert.equal(deleted.length, 0);
+});
+
+test("AguiEventReducer applies adk_tool_display_names to existing and future tool calls", () => {
+  const reducer = new AguiEventReducer();
+  reducer.apply(1, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc_1",
+    toolCallName: "fetch_orders",
+  });
+  const s1 = reducer.apply(2, {
+    type: "CUSTOM",
+    name: "adk_tool_display_names",
+    value: {
+      tool_display_names: {
+        fetch_orders: "Fetch Orders",
+        list_items: "List Items",
+      },
+    },
+  });
+  assert.equal(s1.toolDisplayNames.fetch_orders, "Fetch Orders");
+  assert.equal(s1.toolCalls[0]?.displayName, "Fetch Orders");
+
+  const s2 = reducer.apply(3, {
+    type: "TOOL_CALL_START",
+    toolCallId: "tc_2",
+    toolCallName: "list_items",
+  });
+  assert.equal(s2.toolCalls[1]?.displayName, "List Items");
+});
+
+test("AguiEventReducer reduces provider_native_tool_progress, result, and PROGRESS activities", () => {
+  const reducer = new AguiEventReducer();
+  const s1 = reducer.apply(1, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: { tool_type: "web_search", phase: "searching", item_id: "ws_1", output_index: 0 },
+  });
+  assert.equal(s1.providerNativeTools.length, 1);
+  assert.equal(s1.providerNativeTools[0]?.callId, "ws_1");
+  assert.equal(s1.providerNativeTools[0]?.status, "in_progress");
+  assert.equal(s1.providerNativeTools[0]?.isFinished, false);
+
+  const sAnn = reducer.apply(2, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: { tool_type: "annotation", phase: "added", annotation: { type: "url_citation" } },
+  });
+  assert.equal(sAnn.providerNativeTools.length, 1);
+
+  reducer.apply(3, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: { tool_type: "code_interpreter", phase: "code_delta", item_id: "ci_1", delta: "print(" },
+  });
+  const sCode = reducer.apply(4, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: { tool_type: "code_interpreter", phase: "code_delta", item_id: "ci_1", delta: "42)" },
+  });
+  assert.equal(sCode.providerNativeTools.find((t) => t.callId === "ci_1")?.code, "print(42)");
+
+  reducer.apply(5, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: { tool_type: "remote_mcp", phase: "arguments_delta", item_id: "mcp_1", delta: '{"q":' },
+  });
+  const sMcp = reducer.apply(6, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: {
+      tool_type: "remote_mcp",
+      phase: "arguments_delta",
+      item_id: "mcp_1",
+      delta: '"hi"}',
+      server_label: "deepwiki",
+      name: "ask",
+    },
+  });
+  const mcp = sMcp.providerNativeTools.find((t) => t.callId === "mcp_1");
+  assert.equal(mcp?.arguments, '{"q":"hi"}');
+  assert.equal(mcp?.serverLabel, "deepwiki");
+  assert.equal(mcp?.toolName, "ask");
+
+  const sDone = reducer.apply(7, {
+    type: "CUSTOM",
+    name: "provider_native_tool_progress",
+    value: {
+      tool_type: "web_search",
+      phase: "done",
+      item: {
+        id: "ws_1",
+        status: "completed",
+        action: { query: "adk python", sources: [{ url: "https://example.com", title: "Ex" }] },
+      },
+    },
+  });
+  const ws = sDone.providerNativeTools.find((t) => t.callId === "ws_1");
+  assert.equal(ws?.query, "adk python");
+  assert.equal(ws?.sources.length, 1);
+  assert.equal(ws?.isFinished, true);
+
+  const sRes = reducer.apply(8, {
+    type: "CUSTOM",
+    name: "provider_native_tool_result",
+    value: {
+      tool_type: "web_search",
+      call_id: "ws_1",
+      status: "completed",
+      action: { query: "adk python", sources: [{ url: "https://example.com", title: "Ex" }] },
+    },
+  });
+  assert.equal(sRes.providerNativeTools.find((t) => t.callId === "ws_1")?.sources.length, 1);
+  assert.ok(sRes.providerNativeTools.find((t) => t.callId === "ws_1")?.result);
+
+  const sAct = reducer.apply(9, {
+    type: "ACTIVITY_SNAPSHOT",
+    messageId: "act_progress_1",
+    activityType: "PROGRESS",
+    content: { phase: "provider_native_tool", toolType: "web_search", message: "Searching the web..." },
+    replace: true,
+  });
+  assert.equal(sAct.progressActivities.length, 1);
+
+  const hydrated = new AguiEventReducer(sRes);
+  assert.equal(hydrated.snapshot().providerNativeTools.length, 3);
+});
+
+test("AguiEventReducer replays backend golden native tools event tape", () => {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  let tapePath: string | null = null;
+  for (let i = 0; i < 8; i++) {
+    const cand = join(dir, "tests", "fixtures", "agui_golden_streams", "openai_responses_native_tools.jsonl");
+    if (existsSync(cand)) {
+      tapePath = cand;
+      break;
+    }
+    const parent = resolve(dir, "..");
+    if (parent === dir) break;
+    dir = parent;
+  }
+  assert.ok(tapePath, "Golden event tape fixture not found");
+
+  const reducer = new AguiEventReducer();
+  const lines = readFileSync(tapePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const frame = JSON.parse(trimmed) as { seq: number; event: Record<string, unknown> };
+    const event = AguiEventParser.parse(JSON.stringify(frame.event));
+    assert.notEqual(event.type, "UNKNOWN", `Unexpected UNKNOWN event for ${trimmed}`);
+    reducer.apply(frame.seq, event);
+  }
+
+  const state = reducer.snapshot();
+  assert.equal(state.phase, RunPhase.COMPLETED);
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.messages[0]?.text, "Here are the results.");
+  assert.equal(state.messages[0]?.isComplete, true);
+
+  assert.equal(state.providerNativeTools.length, 2);
+  const ws = state.providerNativeTools.find((t) => t.callId === "ws_e2e_1");
+  assert.equal(ws?.toolType, "web_search");
+  assert.equal(ws?.query, "ADK streaming events");
+  assert.equal(ws?.sources.length, 1);
+  assert.ok(ws?.result);
+  assert.equal(ws?.isFinished, true);
+
+  const ci = state.providerNativeTools.find((t) => t.callId === "ci_e2e_1");
+  assert.equal(ci?.toolType, "code_interpreter");
+  assert.equal(ci?.code, "x = 1\nprint(x + 1)");
+  assert.ok(ci?.result);
+  assert.equal(ci?.isFinished, true);
+
+  assert.ok(state.progressActivities.length >= 1);
+  assert.equal(state.toolDisplayNames.fetch_orders, "Fetch Orders");
 });

@@ -259,7 +259,8 @@ export function useAgentChat(conversationId: string) {
 - `phase`: `IDLE` / `QUEUED_LOCAL` / `STARTING` / `THINKING` / `STREAMING` / `INTERRUPTED` / `COMPLETED` / `CANCELLED` / `FAILED`
 - `messages`: 流式文本气泡（`messageId`、`role`、`text`、`isComplete`、`subagentRunId`）
 - `reasoningMessages`: 推理模型思考流内容（未开启时可通过 `activeSteps.has("thinking")` 展示占位动画）
-- `progressActivities`: 首字前与工具等待期 `PROGRESS` 心跳快照
+- `progressActivities`: 首字前、工具等待期与服务端原生工具实时进展 `PROGRESS` 心跳快照（原生工具阶段 `content.phase === "provider_native_tool"`，含 `toolType` / `toolPhase` / `callId` / `query` / `sourcesCount`）
+- `providerNativeTools`: `ProviderNativeToolState[]`，自动归约 `provider_native_tool_progress` 与 `provider_native_tool_result`（忽略 `annotation` 进度事件；累加 `code_delta` / `arguments_delta`，按 `callId` 合并 `queries`、`sources` 与终态 `result`）
 - `toolCalls`: 工具名称、流式参数 JSON、执行结果
 - `subagents`: 多 Agent 并行分支状态
 - `a2uiSurfaces` / `parsedA2uiSurfaces`: 经 `A2uiSurfaceEngine` 自动归约的 A2UI v1.0 / v0.9 界面模型
@@ -349,7 +350,9 @@ const voiceSession = webSdk.openLiveVoiceSession(conversationId, {
 const unsubState = voiceSession.state.subscribe((state) => {
   // state.phase: IDLE / CONNECTING / LISTENING / TOOL_RUNNING / SPEAKING / STOPPED / ERROR
   // state.captions: 自动按 append/replace 与 is_final 合并后的字幕列表
+  // 同时透传 lastTurnCompleteReason (adk_live_turn_complete)、lastUsage (adk_live_usage) 与 lastVideoFrame (adk_live_video)
 }, true);
+// 标准流式场景下，AguiEventReducer 会将 adk_tool_display_names 折叠进 toolDisplayNames 与 ToolCallState.displayName
 
 const unsubIn = voiceSession.inputAudioLevel.subscribe((lvl) => updateMicWave(lvl));
 const unsubOut = voiceSession.outputAudioLevel.subscribe((lvl) => updateSpeakerWave(lvl));

@@ -65,6 +65,7 @@ let unsub = live.subscribe { state in
 try await live.start()
 ```
 `AppleLiveAudioEngine` enables hardware AEC (`AVAudioSession.Mode.voiceChat`) on iOS, streams 16kHz PCM16 over binary WebSocket frames, flushes playback immediately on barge-in, and handles `adk_live_session_resumption`.
+`LiveVoiceSessionController` also exposes `lastTurnCompleteReason` (`adk_live_turn_complete`), `lastUsage` (`adk_live_usage`), and ephemeral `lastVideoFrame` (`adk_live_video`), while `AguiEventReducer` populates `toolDisplayNames` and `ToolCallState.displayName` from `adk_tool_display_names` and reduces `provider_native_tool_progress` / `provider_native_tool_result` into `providerNativeTools` (`[ProviderNativeToolState]`, ignoring `annotation` progress events). Native-tool lifecycle updates are also bridged to `ACTIVITY_SNAPSHOT(PROGRESS)` (`content["phase"] == "provider_native_tool"`) and surfaced in `progressActivities`.
 
 ## Namespaced Resource APIs
 

@@ -838,6 +838,13 @@ class AppCredentialModel(BusinessBase):
         index=True,
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    priority: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=100, server_default=text("100")
+    )
+    model_map: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
     api_base: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     allowed_models: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
@@ -854,7 +861,21 @@ class AppCredentialModel(BusinessBase):
     )
 
     __table_args__ = (
-        UniqueConstraint("app_id", "provider", name="uq_app_credentials_provider"),
+        Index(
+            "uq_app_credentials_provider_v2",
+            "app_id",
+            "provider",
+            func.coalesce(api_base, ""),
+            func.coalesce(name, ""),
+            unique=True,
+        ),
+        Index(
+            "idx_app_credentials_app_provider_priority",
+            "app_id",
+            "provider",
+            "priority",
+            "created_at",
+        ),
     )
 
 

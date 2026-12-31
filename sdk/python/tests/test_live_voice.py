@@ -223,5 +223,63 @@ async def test_live_voice_controller_lifecycle_captions_resumption_and_barge_in(
         ctrl.set_audio_route(LiveAudioRoute.BLUETOOTH)
         assert ctrl.state.active_audio_route == LiveAudioRoute.BLUETOOTH
 
+        fake_ws.push(
+            json.dumps(
+                {
+                    "type": "live_agui_event",
+                    "live_id": "live-1",
+                    "run_id": "r-1",
+                    "seq": 6,
+                    "ephemeral": False,
+                    "event": {
+                        "type": "CUSTOM",
+                        "name": "adk_live_turn_complete",
+                        "value": {
+                            "turn_complete": True,
+                            "turn_complete_reason": "RESPONSE_REJECTED",
+                        },
+                    },
+                }
+            )
+        )
+        fake_ws.push(
+            json.dumps(
+                {
+                    "type": "live_agui_event",
+                    "live_id": "live-1",
+                    "run_id": "r-1",
+                    "seq": 7,
+                    "ephemeral": True,
+                    "event": {
+                        "type": "CUSTOM",
+                        "name": "adk_live_usage",
+                        "value": {"prompt_tokens": 120, "output_tokens": 45, "total_tokens": 165},
+                    },
+                }
+            )
+        )
+        fake_ws.push(
+            json.dumps(
+                {
+                    "type": "live_agui_event",
+                    "live_id": "live-1",
+                    "run_id": "r-1",
+                    "seq": 8,
+                    "ephemeral": True,
+                    "event": {
+                        "type": "CUSTOM",
+                        "name": "adk_live_video",
+                        "value": {"mime_type": "video/mp4", "data_base64": "AAAA"},
+                    },
+                }
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert ctrl.state.last_turn_complete_reason == "RESPONSE_REJECTED"
+        assert ctrl.state.last_usage is not None
+        assert ctrl.state.last_usage["total_tokens"] == 165
+        assert ctrl.state.last_video_frame is not None
+        assert ctrl.state.last_video_frame["mime_type"] == "video/mp4"
+
         await ctrl.close()
         assert fake_ws.closed is True

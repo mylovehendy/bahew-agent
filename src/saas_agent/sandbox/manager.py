@@ -147,11 +147,14 @@ class SandboxManager:
             return str(raw_spec_key).strip(), True
         if self._credential_vault is not None:
             cred = await db_session.scalar(
-                select(AppCredentialModel).where(
+                select(AppCredentialModel)
+                .where(
                     AppCredentialModel.app_id == app_id,
                     AppCredentialModel.provider.in_(("e2b", "e2b_sandbox")),
                     AppCredentialModel.is_active.is_(True),
                 )
+                .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                .limit(1)
             )
             if cred is not None:
                 plain = self._credential_vault.decrypt_secret(cred.encrypted_api_key)

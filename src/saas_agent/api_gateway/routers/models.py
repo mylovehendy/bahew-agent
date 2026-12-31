@@ -151,27 +151,49 @@ async def list_available_models(
                     AppCredentialModel.app_id == principal.app_id,
                     AppCredentialModel.is_active.is_(True),
                 )
-                .order_by(AppCredentialModel.updated_at.desc(), AppCredentialModel.created_at.desc())
+                .order_by(
+                    AppCredentialModel.priority.asc(),
+                    AppCredentialModel.updated_at.desc(),
+                    AppCredentialModel.created_at.desc(),
+                )
             )
         ).all()
 
-    byok_by_provider = {normalize_provider_name(c.provider): c for c in creds}
+    byok_by_provider: dict[str, list[AppCredentialModel]] = {}
+    for c in creds:
+        byok_by_provider.setdefault(normalize_provider_name(c.provider), []).append(c)
+
+    def _merge_allowed_models(cred_list: list[AppCredentialModel]) -> list[str]:
+        if not cred_list:
+            return []
+        merged: list[str] = []
+        seen: set[str] = set()
+        for c in cred_list:
+            c_allowed = [str(m).strip() for m in (c.allowed_models or []) if str(m).strip()]
+            if not c_allowed:
+                return []
+            for m in c_allowed:
+                if m not in seen:
+                    seen.add(m)
+                    merged.append(m)
+        return merged
+
     known_providers: set[str] = set()
     providers: list[ModelProviderInfo] = []
     for entry in _DEFAULT_PROVIDER_CATALOG:
         p_name = entry["provider"]
         known_providers.add(p_name)
-        cred: Optional[AppCredentialModel] = byok_by_provider.get(p_name)
-        if cred is None and p_name in (
+        cred_list = list(byok_by_provider.get(p_name) or [])
+        if not cred_list and p_name in (
             "openai_native",
             "openai_responses",
             "azure_openai_responses",
             "openai_compatible",
         ):
-            cred = byok_by_provider.get("openai")
-        if cred is None and p_name == "anthropic_native":
-            cred = byok_by_provider.get("anthropic")
-        allowed = list(cred.allowed_models or []) if cred is not None else []
+            cred_list = list(byok_by_provider.get("openai") or [])
+        if not cred_list and p_name == "anthropic_native":
+            cred_list = list(byok_by_provider.get("anthropic") or [])
+        allowed = _merge_allowed_models(cred_list)
         models = allowed if allowed else list(entry["models"])
         providers.append(
             ModelProviderInfo(
@@ -179,17 +201,17 @@ async def list_available_models(
                 display_name=entry["display_name"],
                 models=models,
                 platform_configured=platform_has_provider_key(p_name, settings),
-                byok_configured=cred is not None,
+                byok_configured=bool(cred_list),
                 byok_allowed_models=allowed,
                 supports_byok=entry["supports_byok"],
                 supports_live_bidi=entry["supports_live_bidi"],
             )
         )
 
-    for p_name, cred in byok_by_provider.items():
+    for p_name, cred_list in byok_by_provider.items():
         if p_name in known_providers:
             continue
-        allowed = list(cred.allowed_models or [])
+        allowed = _merge_allowed_models(cred_list)
         providers.append(
             ModelProviderInfo(
                 provider=p_name,

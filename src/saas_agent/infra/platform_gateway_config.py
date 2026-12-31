@@ -105,7 +105,7 @@ PLATFORM_GATEWAY_CATEGORIES: tuple[GatewaySettingCategoryMeta, ...] = (
 )
 
 PLATFORM_GATEWAY_FIELDS: tuple[GatewaySettingFieldSpec, ...] = (
-    # --- LLM Gateways (12) ---
+    # --- LLM Gateways (17) ---
     GatewaySettingFieldSpec(
         key="default_model_provider",
         category="llm",
@@ -153,6 +153,14 @@ PLATFORM_GATEWAY_FIELDS: tuple[GatewaySettingFieldSpec, ...] = (
         description="平台默认 OpenAI / 兼容网关密钥（加密存储）。",
     ),
     GatewaySettingFieldSpec(
+        key="openai_api_fallbacks",
+        category="llm",
+        value_type="gateway_endpoint_list",
+        label="OpenAI / 兼容备用网关列表",
+        description="主 OpenAI / 兼容网关不可用时按优先级自动故障切换的备用网关列表（密钥 Fernet 加密存储，支持协议与模型名映射）。",
+        empty_value=[],
+    ),
+    GatewaySettingFieldSpec(
         key="google_api_base",
         category="llm",
         value_type="url",
@@ -165,6 +173,14 @@ PLATFORM_GATEWAY_FIELDS: tuple[GatewaySettingFieldSpec, ...] = (
         value_type="secret_str",
         label="Google Gemini API Key",
         description="平台默认 Gemini / Gemma / Live 密钥（加密存储）。",
+    ),
+    GatewaySettingFieldSpec(
+        key="google_api_fallbacks",
+        category="llm",
+        value_type="gateway_endpoint_list",
+        label="Google Gemini 备用网关列表",
+        description="主 Gemini 网关不可用时按优先级自动故障切换的备用网关列表（密钥 Fernet 加密存储，支持协议与模型名映射）。",
+        empty_value=[],
     ),
     GatewaySettingFieldSpec(
         key="anthropic_api_base",
@@ -181,6 +197,14 @@ PLATFORM_GATEWAY_FIELDS: tuple[GatewaySettingFieldSpec, ...] = (
         description="平台默认 Claude 密钥（加密存储）。",
     ),
     GatewaySettingFieldSpec(
+        key="anthropic_api_fallbacks",
+        category="llm",
+        value_type="gateway_endpoint_list",
+        label="Anthropic Claude 备用网关列表",
+        description="主 Anthropic 网关不可用时按优先级自动故障切换的备用网关列表（密钥 Fernet 加密存储，支持协议与模型名映射）。",
+        empty_value=[],
+    ),
+    GatewaySettingFieldSpec(
         key="deepseek_api_base",
         category="llm",
         value_type="url",
@@ -193,6 +217,23 @@ PLATFORM_GATEWAY_FIELDS: tuple[GatewaySettingFieldSpec, ...] = (
         value_type="secret_str",
         label="DeepSeek API Key",
         description="平台默认 DeepSeek 密钥（加密存储）。",
+    ),
+    GatewaySettingFieldSpec(
+        key="deepseek_api_fallbacks",
+        category="llm",
+        value_type="gateway_endpoint_list",
+        label="DeepSeek 备用网关列表",
+        description="主 DeepSeek 网关不可用时按优先级自动故障切换的备用网关列表（密钥 Fernet 加密存储，支持协议与模型名映射）。",
+        empty_value=[],
+    ),
+    GatewaySettingFieldSpec(
+        key="llm_gateway_cooldown_seconds",
+        category="llm",
+        value_type="int",
+        label="语言模型网关故障冷却时间（秒）",
+        description="语言模型网关发生连接/5xx/429/鉴权/可用性故障后进入短时熔断冷却的秒数（0 表示关闭熔断，仅按优先级顺序切换）。",
+        min_value=0.0,
+        max_value=3600.0,
     ),
     # --- Media Gateways (14) ---
     GatewaySettingFieldSpec(
@@ -547,6 +588,67 @@ def _clone_value(value: Any) -> Any:
 
 _FALLBACK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
 _MEDIA_COOLDOWN_KEY_PREFIX = "agui:media_gw:cooldown:"
+_LLM_COOLDOWN_KEY_PREFIX = "agui:llm_gw:cooldown:"
+
+_FALLBACK_POOL_SPECS: dict[str, dict[str, Any]] = {
+    "image_gateway_fallbacks": {
+        "kind": "media",
+        "require_api_base": True,
+        "default_provider": "openai_images",
+        "id_prefix": "img-gw",
+        "allowed_providers": frozenset({"openai_images"}),
+    },
+    "video_gateway_fallbacks": {
+        "kind": "media",
+        "require_api_base": True,
+        "default_provider": "openai_async_videos",
+        "id_prefix": "vid-gw",
+        "allowed_providers": frozenset({"openai_async_videos", "openai_videos", "apimart_video"}),
+    },
+    "openai_api_fallbacks": {
+        "kind": "llm",
+        "family": "openai",
+        "require_api_base": False,
+        "default_provider": "",
+        "id_prefix": "oai-gw",
+        "allowed_providers": frozenset(
+            {"", "openai_native", "openai_responses", "azure_openai_responses", "openai", "openai_compatible"}
+        ),
+    },
+    "google_api_fallbacks": {
+        "kind": "llm",
+        "family": "gemini",
+        "require_api_base": False,
+        "default_provider": "",
+        "id_prefix": "gem-gw",
+        "allowed_providers": frozenset({"", "gemini", "gemma", "openai_native", "openai_compatible"}),
+    },
+    "anthropic_api_fallbacks": {
+        "kind": "llm",
+        "family": "anthropic",
+        "require_api_base": False,
+        "default_provider": "",
+        "id_prefix": "ant-gw",
+        "allowed_providers": frozenset(
+            {"", "anthropic_native", "anthropic", "openai_native", "openai_compatible"}
+        ),
+    },
+    "deepseek_api_fallbacks": {
+        "kind": "llm",
+        "family": "deepseek",
+        "require_api_base": False,
+        "default_provider": "",
+        "id_prefix": "ds-gw",
+        "allowed_providers": frozenset({"", "deepseek", "openai_native", "openai_compatible"}),
+    },
+}
+
+_LLM_FAMILY_KEY_GROUPS: tuple[tuple[str, str, str, str], ...] = (
+    ("openai", "openai_api_base", "openai_api_key", "openai_api_fallbacks"),
+    ("gemini", "google_api_base", "google_api_key", "google_api_fallbacks"),
+    ("anthropic", "anthropic_api_base", "anthropic_api_key", "anthropic_api_fallbacks"),
+    ("deepseek", "deepseek_api_base", "deepseek_api_key", "deepseek_api_fallbacks"),
+)
 
 
 def _is_non_empty_value(spec: GatewaySettingFieldSpec, value: Any) -> bool:
@@ -820,16 +922,18 @@ class PlatformGatewayConfigService:
         if len(raw_value) > 20:
             raise DomainError(f"Setting '{spec.key}' supports at most 20 fallback gateways")
 
+        from saas_agent.agent_runtime.model_router import normalize_provider_name
         from saas_agent.media_engine.providers import validate_adapter_config
 
-        is_image = spec.key == "image_gateway_fallbacks"
-        default_provider = "openai_images" if is_image else "openai_async_videos"
-        id_prefix = "img-gw" if is_image else "vid-gw"
-        allowed_providers = (
-            {"openai_images"}
-            if is_image
-            else {"openai_async_videos", "openai_videos", "apimart_video"}
-        )
+        pool_spec = _FALLBACK_POOL_SPECS.get(spec.key)
+        if pool_spec is None:
+            raise DomainError(f"Unsupported gateway_endpoint_list setting '{spec.key}'")
+
+        is_llm = pool_spec["kind"] == "llm"
+        require_api_base = bool(pool_spec["require_api_base"])
+        default_provider = str(pool_spec["default_provider"])
+        id_prefix = str(pool_spec["id_prefix"])
+        allowed_providers = pool_spec["allowed_providers"]
         allow_private = bool(
             self._settings.allow_private_mcp_urls or not self._settings.is_production
         )
@@ -862,21 +966,30 @@ class PlatformGatewayConfigService:
             if len(raw_name) > 80:
                 raise DomainError(f"Fallback gateway name '{raw_name[:20]}...' exceeds 80 characters")
 
-            raw_prov = str(entry.get("gateway_provider") or default_provider).strip().lower()
+            raw_prov_input = str(entry.get("gateway_provider") or "").strip()
+            if is_llm:
+                raw_prov = normalize_provider_name(raw_prov_input) if raw_prov_input else default_provider
+            else:
+                raw_prov = (raw_prov_input or default_provider).lower()
             if raw_prov not in allowed_providers:
                 raise DomainError(
                     f"Fallback gateway '{raw_name}' has unsupported gateway_provider '{raw_prov}'. "
                     f"Allowed: {sorted(allowed_providers)}"
                 )
-            if raw_prov == "apimart_video":
+            if not is_llm and raw_prov == "apimart_video":
                 raw_prov = "openai_async_videos"
 
             raw_base = entry.get("api_base")
-            if not isinstance(raw_base, str) or not raw_base.strip():
-                raise DomainError(f"Fallback gateway '{raw_name}' requires a valid api_base URL")
-            safe_base = (
-                await async_validate_remote_url(raw_base.strip().rstrip("/"), allow_private=allow_private)
-            ).rstrip("/")
+            if raw_base is None or (isinstance(raw_base, str) and not raw_base.strip()):
+                if require_api_base:
+                    raise DomainError(f"Fallback gateway '{raw_name}' requires a valid api_base URL")
+                safe_base = ""
+            elif not isinstance(raw_base, str):
+                raise DomainError(f"Fallback gateway '{raw_name}' api_base must be a URL string")
+            else:
+                safe_base = (
+                    await async_validate_remote_url(raw_base.strip().rstrip("/"), allow_private=allow_private)
+                ).rstrip("/")
 
             raw_key = entry.get("api_key")
             clean_key = raw_key.strip() if isinstance(raw_key, str) else ""
@@ -921,7 +1034,9 @@ class PlatformGatewayConfigService:
                     if ck and cv:
                         clean_model_map[ck] = cv
 
-            clean_adapter_cfg = validate_adapter_config(entry.get("adapter_config"))
+            clean_adapter_cfg = (
+                {} if is_llm and not entry.get("adapter_config") else validate_adapter_config(entry.get("adapter_config"))
+            )
             normalized.append(
                 (
                     priority,
@@ -1193,10 +1308,45 @@ class PlatformGatewayConfigService:
             existing_rows=existing_rows_snapshot,
             validated=validated,
         )
+        await self._clear_affected_llm_cooldowns(
+            changed_keys=set(validated.keys()) | set(reset_keys),
+            existing_rows=existing_rows_snapshot,
+            validated=validated,
+        )
         await self._broadcast_reload()
         snapshot = await self.get_snapshot()
         snapshot["synced_media_bindings"] = synced_bindings
         return snapshot
+
+    async def _clear_affected_llm_cooldowns(
+        self,
+        *,
+        changed_keys: set[str],
+        existing_rows: dict[str, PlatformGatewaySettingModel],
+        validated: dict[str, Any],
+    ) -> None:
+        if self._redis is None:
+            return
+        channel_ids: set[str] = set()
+        for family, base_key, secret_key, fb_key in _LLM_FAMILY_KEY_GROUPS:
+            if changed_keys & {base_key, secret_key}:
+                channel_ids.add(f"platform_primary:{family}")
+            if fb_key in changed_keys:
+                spec = PLATFORM_GATEWAY_FIELDS_BY_KEY[fb_key]
+                if fb_key in existing_rows:
+                    for entry in self._decrypt_row_value(spec, existing_rows[fb_key]) or []:
+                        if isinstance(entry, dict) and entry.get("id"):
+                            channel_ids.add(f"platform_fallback:{family}:{entry['id']}")
+                for entry in validated.get(fb_key) or []:
+                    if isinstance(entry, dict) and entry.get("id"):
+                        channel_ids.add(f"platform_fallback:{family}:{entry['id']}")
+        if not channel_ids:
+            return
+        try:
+            keys = [f"{_LLM_COOLDOWN_KEY_PREFIX}{cid}" for cid in channel_ids]
+            await self._redis.client.delete(*keys)
+        except Exception:
+            logger.warning("Failed clearing LLM gateway cooldown keys", exc_info=True)
 
     async def _clear_affected_media_cooldowns(
         self,

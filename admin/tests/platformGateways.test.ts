@@ -14,19 +14,24 @@ import {
 import type { PlatformGatewaySettingItem } from "../src/types/api.ts";
 
 const BACKEND_CANONICAL_KEYS = [
-  // LLM (12)
+  // LLM (17)
   "default_model_provider",
   "default_model_name",
   "default_reasoning_effort",
   "default_reasoning_summary",
   "openai_api_base",
   "openai_api_key",
+  "openai_api_fallbacks",
   "google_api_base",
   "google_api_key",
+  "google_api_fallbacks",
   "anthropic_api_base",
   "anthropic_api_key",
+  "anthropic_api_fallbacks",
   "deepseek_api_base",
   "deepseek_api_key",
+  "deepseek_api_fallbacks",
+  "llm_gateway_cooldown_seconds",
   // Media (14)
   "image_gateway_base_url",
   "image_gateway_api_key",
@@ -105,7 +110,7 @@ function buildMap(items: PlatformGatewaySettingItem[]) {
   return map;
 }
 
-test("GATEWAY_GROUPS covers all 55 backend keys without omissions or duplicates", () => {
+test("GATEWAY_GROUPS covers all 60 backend keys without omissions or duplicates", () => {
   const seen = new Set<string>();
   for (const g of GATEWAY_GROUPS) {
     for (const key of g.keys) {
@@ -113,7 +118,7 @@ test("GATEWAY_GROUPS covers all 55 backend keys without omissions or duplicates"
       seen.add(key);
     }
   }
-  assert.equal(seen.size, 55);
+  assert.equal(seen.size, 60);
   for (const key of BACKEND_CANONICAL_KEYS) {
     assert.ok(seen.has(key), `Missing canonical key: ${key}`);
   }
@@ -389,4 +394,47 @@ test("gateway_endpoint_list handles draft cloning, blank api_key preservation, m
   assert.equal(patchedList.length, 1);
   assert.equal("api_key" in patchedList[0], false);
   assert.deepEqual(patchedList[0].model_map, { "*": "default-img", "gpt-image-2": "flux-pro-v2" });
+});
+
+test("LLM fallback pools support fallback-only readiness, optional api_base, and empty gateway_provider", () => {
+  const oaiGroup = GATEWAY_GROUPS.find((g) => g.id === "llm_openai")!;
+  const itemsByKey = buildMap([
+    makeItem({ key: "openai_api_key", is_configured: false }),
+    makeItem({ key: "openai_api_base", value_type: "url", value: "" }),
+    makeItem({ key: "google_api_key", is_configured: false }),
+    makeItem({ key: "anthropic_api_key", is_configured: false }),
+    makeItem({ key: "deepseek_api_key", is_configured: false }),
+    makeItem({ key: "dashscope_api_key", is_configured: false }),
+    makeItem({
+      key: "openai_api_fallbacks",
+      category: "llm",
+      value_type: "gateway_endpoint_list",
+      is_secret: true,
+      is_configured: true,
+      secret_count: 1,
+      value: [
+        {
+          id: "oai-gw-1",
+          name: "OpenAI Backup",
+          gateway_provider: "",
+          api_base: "",
+          priority: 200,
+          enabled: true,
+          model_map: { "gpt-5": "gpt-4.1" },
+          adapter_config: {},
+          has_api_key: true,
+          masked_api_key: "sk-***11",
+        },
+      ],
+    }),
+  ]);
+
+  assert.equal(checkDefaultProviderReadiness("openai_responses", itemsByKey).ready, true);
+  assert.equal(evaluateGatewayGroupStatus(oaiGroup, itemsByKey).badgeText, "仅备用 (1)");
+
+  const draft = buildGroupDraftFromSnapshot(oaiGroup, itemsByKey);
+  const firstEntry = (draft.openai_api_fallbacks as Array<Record<string, unknown>>)[0];
+  assert.equal(firstEntry.gateway_provider, "");
+  assert.equal(firstEntry.api_base, "");
+  assert.deepEqual(computeGatewayPatch(itemsByKey, draft, ["openai_api_fallbacks"]).changedKeys, []);
 });

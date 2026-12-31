@@ -185,6 +185,7 @@ export {
   RunPhase,
   createInitialRunUiState,
   type ActivitySurfaceState,
+  type ProviderNativeToolState,
   type RunUiState,
   type StreamingReasoningMessage,
   type StreamingTextMessage,

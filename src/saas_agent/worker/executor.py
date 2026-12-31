@@ -80,6 +80,7 @@ from saas_agent.api_gateway.routers.usage import (
     RUNS_COUNTER,
     TOKENS_COUNTER,
 )
+from saas_agent.event_engine.invariants import RunStreamInvariantMonitor
 
 _TTFT_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -316,6 +317,8 @@ def _build_usage_breakdown(
                 "has_reasoning": False,
                 "cached_input_tokens": 0,
                 "has_cached": False,
+                "cache_write_input_tokens": 0,
+                "has_cache_write": False,
             },
         )
         bucket["prompt_tokens"] += entry.prompt_tokens
@@ -327,6 +330,9 @@ def _build_usage_breakdown(
         if entry.cached_input_tokens is not None:
             bucket["cached_input_tokens"] += entry.cached_input_tokens
             bucket["has_cached"] = True
+        if getattr(entry, "cache_write_input_tokens", None) is not None:
+            bucket["cache_write_input_tokens"] += entry.cache_write_input_tokens
+            bucket["has_cache_write"] = True
 
     def _finalize_item(
         *,
@@ -337,6 +343,7 @@ def _build_usage_breakdown(
         total_tokens: int,
         reasoning_tokens: Optional[int],
         cached_input_tokens: Optional[int],
+        cache_write_input_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         eff_total = total_tokens or (prompt_tokens + completion_tokens)
         cost = compute_cost_usd_micros(
@@ -353,6 +360,7 @@ def _build_usage_breakdown(
             "total_tokens": eff_total,
             "reasoning_tokens": reasoning_tokens,
             "cached_input_tokens": cached_input_tokens,
+            "cache_write_input_tokens": cache_write_input_tokens,
             "cost_usd_micros": cost,
         }
 
@@ -366,6 +374,7 @@ def _build_usage_breakdown(
                 total_tokens=total_toks,
                 reasoning_tokens=totals.reasoning_tokens,
                 cached_input_tokens=totals.cached_input_tokens,
+                cache_write_input_tokens=getattr(totals, "cache_write_input_tokens", None),
             )
         ]
 
@@ -374,6 +383,9 @@ def _build_usage_breakdown(
     comp_t_sum = int(getattr(totals, "compaction_total_tokens", 0) or 0)
     comp_r_sum = sum(b["reasoning_tokens"] for b in grouped_comp.values() if b["has_reasoning"])
     comp_cached_sum = sum(b["cached_input_tokens"] for b in grouped_comp.values() if b["has_cached"])
+    comp_cache_write_sum = sum(
+        b["cache_write_input_tokens"] for b in grouped_comp.values() if b["has_cache_write"]
+    )
 
     items: list[dict[str, Any]] = []
     main_p = max(0, totals.prompt_tokens - comp_p_sum)
@@ -390,6 +402,12 @@ def _build_usage_breakdown(
             if totals.cached_input_tokens is not None
             else None
         )
+        totals_cw = getattr(totals, "cache_write_input_tokens", None)
+        main_cache_write = (
+            max(0, totals_cw - comp_cache_write_sum)
+            if totals_cw is not None
+            else None
+        )
         items.append(
             _finalize_item(
                 provider=main_prov,
@@ -399,6 +417,7 @@ def _build_usage_breakdown(
                 total_tokens=main_t,
                 reasoning_tokens=main_r,
                 cached_input_tokens=main_cached,
+                cache_write_input_tokens=main_cache_write,
             )
         )
 
@@ -412,6 +431,9 @@ def _build_usage_breakdown(
                 total_tokens=bucket["total_tokens"],
                 reasoning_tokens=bucket["reasoning_tokens"] if bucket["has_reasoning"] else None,
                 cached_input_tokens=bucket["cached_input_tokens"] if bucket["has_cached"] else None,
+                cache_write_input_tokens=(
+                    bucket["cache_write_input_tokens"] if bucket["has_cache_write"] else None
+                ),
             )
         )
     return items
@@ -492,6 +514,8 @@ def _build_agui_token_usage(
         }
         if item["cached_input_tokens"] is not None:
             kwargs["cached_input_tokens"] = item["cached_input_tokens"]
+        if item.get("cache_write_input_tokens") is not None:
+            kwargs["cache_write_input_tokens"] = item["cache_write_input_tokens"]
         if item["reasoning_tokens"] is not None:
             kwargs["reasoning_tokens"] = item["reasoning_tokens"]
         out.append(TokenUsage(**kwargs))
@@ -623,6 +647,17 @@ class RunExecutionCoordinator:
                     model_name=model_name,
                 )
 
+        async def _resolve_cred_pool(
+            provider: str, model_name: Optional[str]
+        ) -> list[Any]:
+            async with self._db.session(app_id=app_id) as db_sess:
+                return await self.resolve_app_byok_credential_pool(
+                    db_sess,
+                    app_id=app_id,
+                    model_provider=provider,
+                    model_name=model_name,
+                )
+
         async def _list_callable(
             query: Optional[str], limit: int, exclude_agent_id: Optional[uuid.UUID]
         ) -> list[AgentModel]:
@@ -651,6 +686,7 @@ class RunExecutionCoordinator:
             root_agent_model=agent_model,
             runner_adapter=self._runner_adapter,
             credential_resolver=_resolve_creds,
+            credential_pool_resolver=_resolve_cred_pool,
             list_agents_fn=_list_callable,
             resolve_agent_fn=_resolve_callable,
             run_deadline_monotonic=time.monotonic() + float(run_timeout_seconds),
@@ -798,17 +834,18 @@ class RunExecutionCoordinator:
             updated_at=agent_model.updated_at,
         )
 
-    async def resolve_app_byok_credentials(
+    async def resolve_app_byok_credential_pool(
         self,
         db_session: Any,
         *,
         app_id: uuid.UUID,
         model_provider: str,
         model_name: Optional[str] = None,
-    ) -> tuple[Optional[str], Optional[str]]:
-        """Resolve active app BYOK API key and base URL for a model provider, enforcing `allowed_models`."""
+    ) -> list[Any]:
+        """Resolve ordered active app BYOK failover endpoints for a model provider, enforcing `allowed_models`."""
         if self._credential_vault is None:
-            return None, None
+            return []
+        from saas_agent.agent_runtime.llm_gateway_health import LlmGatewayEndpoint
         from saas_agent.agent_runtime.model_router import (
             normalize_api_base,
             normalize_provider_name,
@@ -840,29 +877,94 @@ class RunExecutionCoordinator:
 
         creds = (
             await db_session.scalars(
-                select(AppCredentialModel).where(
+                select(AppCredentialModel)
+                .where(
                     AppCredentialModel.app_id == app_id,
                     AppCredentialModel.provider.in_(candidate_providers),
                     AppCredentialModel.is_active.is_(True),
                 )
+                .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.created_at.asc())
             )
         ).all()
-        by_provider = {normalize_provider_name(c.provider): c for c in creds}
-        cred = next(
-            (by_provider[p] for p in candidate_providers if p in by_provider),
-            None,
+        if not creds:
+            return []
+
+        rank_by_prov = {p: idx for idx, p in enumerate(candidate_providers)}
+        ordered_creds = sorted(
+            creds,
+            key=lambda c: (
+                rank_by_prov.get(normalize_provider_name(c.provider), len(candidate_providers)),
+                int(getattr(c, "priority", 100) or 100),
+                c.created_at,
+            ),
         )
-        if cred is None:
-            return None, None
-        allowed = [str(m).strip() for m in (cred.allowed_models or []) if str(m).strip()]
-        if allowed and model_name and model_name.strip() not in allowed:
+
+        clean_model = (model_name or "").strip()
+        eligible: list[AppCredentialModel] = []
+        denied_provider: Optional[str] = None
+        for c in ordered_creds:
+            allowed = [str(m).strip() for m in (c.allowed_models or []) if str(m).strip()]
+            if allowed and clean_model and clean_model not in allowed:
+                denied_provider = denied_provider or c.provider
+                continue
+            eligible.append(c)
+
+        if not eligible:
             raise PermissionDeniedError(
-                f"Model '{model_name}' is not permitted by active BYOK credential '{cred.provider}'"
+                f"Model '{model_name}' is not permitted by active BYOK credential '{denied_provider}'"
             )
-        return (
-            self._credential_vault.decrypt_secret(cred.encrypted_api_key),
-            normalize_api_base(cred.api_base),
+
+        endpoints: list[LlmGatewayEndpoint] = []
+        seen_sigs: set[tuple[str, str, str, str]] = set()
+        for c in eligible:
+            plain_key = self._credential_vault.decrypt_secret(c.encrypted_api_key)
+            eff_base = normalize_api_base(c.api_base)
+            raw_map = getattr(c, "model_map", None)
+            model_map = raw_map if isinstance(raw_map, dict) else {}
+            mapped_model = (
+                str(model_map.get(clean_model) or model_map.get("*") or clean_model).strip()
+                if clean_model
+                else ""
+            )
+            sig = (provider_key, eff_base or "", plain_key, mapped_model)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            cred_name = (getattr(c, "name", None) or "").strip() or c.provider
+            endpoints.append(
+                LlmGatewayEndpoint(
+                    channel_id=f"app_cred:{c.id}",
+                    channel_name=cred_name,
+                    source="app_credential",
+                    provider=provider_key,
+                    api_key=plain_key,
+                    api_base=eff_base,
+                    upstream_model_name=mapped_model,
+                    priority=int(getattr(c, "priority", 100) or 100),
+                    credential_id=str(c.id),
+                    used_byok=True,
+                )
+            )
+        return endpoints
+
+    async def resolve_app_byok_credentials(
+        self,
+        db_session: Any,
+        *,
+        app_id: uuid.UUID,
+        model_provider: str,
+        model_name: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Resolve primary active app BYOK API key and base URL for a model provider, enforcing `allowed_models`."""
+        pool = await self.resolve_app_byok_credential_pool(
+            db_session,
+            app_id=app_id,
+            model_provider=model_provider,
+            model_name=model_name,
         )
+        if not pool:
+            return None, None
+        return pool[0].api_key, pool[0].api_base
 
     async def resolve_tree_byok_credentials(
         self,
@@ -875,16 +977,22 @@ class RunExecutionCoordinator:
         Optional[str],
         dict[tuple[str, Optional[str]], tuple[Optional[str], Optional[str]]],
     ]:
-        """Resolve app BYOK credentials for root and any distinct sub-agent/node providers."""
-        root_key, root_base = await self.resolve_app_byok_credentials(
+        """Resolve app BYOK credentials & failover pools for root and distinct sub-agent/node providers."""
+        from saas_agent.agent_runtime.llm_gateway_health import ProviderCredentialsMap
+
+        root_pool = await self.resolve_app_byok_credential_pool(
             db_session,
             app_id=app_id,
             model_provider=agent_model.model_provider,
             model_name=agent_model.model_name,
         )
-        creds: dict[tuple[str, Optional[str]], tuple[Optional[str], Optional[str]]] = {
-            (agent_model.model_provider, agent_model.model_name): (root_key, root_base)
-        }
+        root_key = root_pool[0].api_key if root_pool else None
+        root_base = root_pool[0].api_base if root_pool else None
+        creds = ProviderCredentialsMap(
+            {(agent_model.model_provider, agent_model.model_name): (root_key, root_base)}
+        )
+        if root_pool:
+            creds.set_pool(agent_model.model_provider, agent_model.model_name, root_pool)
         for provider, model_name in collect_agent_provider_targets(
             agent_model,
             default_events_compaction=self._settings.default_events_compaction,
@@ -892,12 +1000,19 @@ class RunExecutionCoordinator:
             key = (provider, model_name)
             if key in creds:
                 continue
-            creds[key] = await self.resolve_app_byok_credentials(
+            target_pool = await self.resolve_app_byok_credential_pool(
                 db_session,
                 app_id=app_id,
                 model_provider=provider,
                 model_name=model_name,
             )
+            creds[key] = (
+                (target_pool[0].api_key, target_pool[0].api_base)
+                if target_pool
+                else (None, None)
+            )
+            if target_pool:
+                creds.set_pool(provider, model_name, target_pool)
         return root_key, root_base, creds
 
     async def _apply_primary_byok_fallback_if_needed(
@@ -933,7 +1048,11 @@ class RunExecutionCoordinator:
                 AppCredentialModel.is_active.is_(True),
                 AppCredentialModel.provider.notin_(non_llm_providers),
             )
-            .order_by(AppCredentialModel.updated_at.desc(), AppCredentialModel.created_at.desc())
+            .order_by(
+                AppCredentialModel.priority.asc(),
+                AppCredentialModel.updated_at.desc(),
+                AppCredentialModel.created_at.desc(),
+            )
             .limit(1)
         )
         if primary is None:
@@ -1020,6 +1139,19 @@ class RunExecutionCoordinator:
                 byok_api_key,
                 byok_api_base,
             )
+            if hasattr(tree_creds, "get_pool") and not tree_creds.get_pool(
+                agent_model.model_provider, agent_model.model_name
+            ):
+                fallback_pool = await self.resolve_app_byok_credential_pool(
+                    db_session,
+                    app_id=app_id,
+                    model_provider=agent_model.model_provider,
+                    model_name=agent_model.model_name,
+                )
+                if fallback_pool:
+                    tree_creds.set_pool(
+                        agent_model.model_provider, agent_model.model_name, fallback_pool
+                    )
         return agent_model, byok_api_key, byok_api_base, tree_creds
 
     async def _maybe_enqueue_memory_ingestion(
@@ -2521,6 +2653,11 @@ class RunExecutionCoordinator:
                     user_id=run_user_id,
                     run_input=run_input,
                 )
+                invariant_monitor = RunStreamInvariantMonitor(
+                    run_id=run_id,
+                    model_provider=agent_model.model_provider,
+                    started_mono=run_started_mono,
+                )
                 async for raw_event in self._runner_adapter.run_agui_stream(
                     agent_model=agent_model,
                     session_binding=session_binding,
@@ -2544,6 +2681,8 @@ class RunExecutionCoordinator:
 
                     safe_events = sanitizer.process_event(raw_event)
                     for safe_evt in safe_events:
+                        with suppress(Exception):
+                            invariant_monitor.observe(safe_evt)
                         if not ttft_recorded:
                             ev_type_val = (
                                 safe_evt.type.value
@@ -2846,6 +2985,13 @@ class RunExecutionCoordinator:
                 model_provider=agent_model.model_provider,
                 status="completed",
             ).inc()
+            with suppress(Exception):
+                invariant_monitor.finalize(
+                    llm_calls=int(getattr(usage_totals, "model_calls", 0) or 0),
+                    total_tokens=total_toks,
+                    provider_tool_usage=getattr(usage_totals, "provider_tool_usage", None),
+                    is_cancelled_or_error=False,
+                )
             RUN_DURATION_SECONDS.labels(
                 model_provider=agent_model.model_provider,
                 status="completed",
@@ -3102,6 +3248,11 @@ class RunExecutionCoordinator:
                     )
                 )
                 _inv_stack.enter_context(bind_delegation_runtime(delegation_coordinator))
+                inv_invariant_monitor = RunStreamInvariantMonitor(
+                    run_id=run_id,
+                    model_provider=agent_model.model_provider,
+                    started_mono=inv_started_mono,
+                )
                 async for raw_event in self._runner_adapter.resume_adk_invocation_stream(
                     agent_model=agent_model,
                     session_binding=session_binding,
@@ -3120,6 +3271,8 @@ class RunExecutionCoordinator:
                         self._trigger_cooperative_cancel(run_id, cancel_scope, abort_signal)
                         break
                     for safe_evt in sanitizer.process_event(raw_event):
+                        with suppress(Exception):
+                            inv_invariant_monitor.observe(safe_evt)
                         if not inv_ttft_recorded:
                             ev_type_val = (
                                 safe_evt.type.value
@@ -3349,6 +3502,13 @@ class RunExecutionCoordinator:
                 model_provider=agent_model.model_provider,
                 status="completed",
             ).inc()
+            with suppress(Exception):
+                inv_invariant_monitor.finalize(
+                    llm_calls=int(getattr(usage_totals, "model_calls", 0) or 0),
+                    total_tokens=total_toks,
+                    provider_tool_usage=getattr(usage_totals, "provider_tool_usage", None),
+                    is_cancelled_or_error=False,
+                )
             RUN_DURATION_SECONDS.labels(
                 model_provider=agent_model.model_provider,
                 status="completed",

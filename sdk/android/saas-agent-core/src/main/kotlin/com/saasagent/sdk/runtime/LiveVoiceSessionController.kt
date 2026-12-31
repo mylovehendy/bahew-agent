@@ -97,6 +97,9 @@ data class LiveVoiceUiState(
     val liveArchitecture: String? = null,
     val audioTransport: String? = null,
     val interactionStatus: String? = null,
+    val lastTurnCompleteReason: String? = null,
+    val lastUsage: JsonObject? = null,
+    val lastVideoFrame: JsonObject? = null,
     val resumptionHandle: String? = null,
     val goAwayWarning: Boolean = false,
     val isMuted: Boolean = false,
@@ -422,13 +425,27 @@ class LiveVoiceSessionController(
                     }
 
                     "adk_live_turn_complete" -> {
+                        val reason = (payload?.get("turn_complete_reason") as? JsonPrimitive)?.contentOrNull
                         _state.update { cur ->
                             val stillWorking = cur.interactionStatus == "IN_PROGRESS"
                             cur.copy(
                                 phase = if (stillWorking) cur.phase else LiveVoicePhase.LISTENING,
                                 activeToolName = if (stillWorking) cur.activeToolName else null,
                                 interactionStatus = if (stillWorking) cur.interactionStatus else null,
+                                lastTurnCompleteReason = reason ?: cur.lastTurnCompleteReason,
                             )
+                        }
+                    }
+
+                    "adk_live_usage" -> {
+                        if (payload != null) {
+                            _state.update { it.copy(lastUsage = payload) }
+                        }
+                    }
+
+                    "adk_live_video" -> {
+                        if (payload != null) {
+                            _state.update { it.copy(lastVideoFrame = payload) }
                         }
                     }
 

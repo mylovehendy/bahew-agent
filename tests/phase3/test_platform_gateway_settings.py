@@ -95,7 +95,7 @@ async def test_platform_gateway_authorization_matrix(app_client) -> None:
         headers={"Authorization": f"Bearer {super_token}", "X-Platform-Admin-Key": ""},
     )
     assert resp_super.status_code == 200
-    assert len(resp_super.json()["items"]) == 55
+    assert len(resp_super.json()["items"]) == 60
 
     # X-Platform-Admin-Key -> 200
     resp_key = await client.get(
@@ -927,5 +927,158 @@ async def test_media_gateways_have_no_hardcoded_relay_defaults_and_probe_fails_l
         assert resp.status_code == 400, f"{target}: {resp.status_code} {resp.text}"
         err_msg = resp.json()["error"]["message"].lower()
         assert "not configured" in err_msg
+
+
+async def test_platform_llm_fallback_pool_encryption_validation_probe_and_health(
+    app_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, client = app_client
+    tracker = app.state.llm_gateway_health
+
+    oai_secret = "sk-oai-backup-secret-xyz-5555"
+    gem_secret = "AIza-gem-backup-secret-abc-7777"
+    patch_resp = await client.patch(
+        "/v1/platform/admin/gateways",
+        json={
+            "values": {
+                "llm_gateway_cooldown_seconds": 75,
+                "openai_api_fallbacks": [
+                    {
+                        "id": "oai-bk-1",
+                        "name": "OpenAI Backup 1",
+                        "gateway_provider": "openai_native",
+                        "api_base": "https://oai-backup.example.test/v1/",
+                        "api_key": oai_secret,
+                        "priority": 200,
+                        "enabled": True,
+                        "model_map": {"gpt-5": "gpt-4.1", "*": "gpt-4o-mini"},
+                    }
+                ],
+                "google_api_fallbacks": [
+                    {
+                        "id": "gem-bk-1",
+                        "name": "Gemini Backup Official",
+                        "gateway_provider": "",
+                        "api_base": "",
+                        "api_key": gem_secret,
+                        "priority": 250,
+                        "enabled": True,
+                        "model_map": {"gemini-2.5-pro": "gemini-2.5-flash"},
+                    }
+                ],
+            }
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    snap = patch_resp.json()
+    raw_snap_text = str(snap)
+    assert oai_secret not in raw_snap_text
+    assert gem_secret not in raw_snap_text
+
+    by_key = {item["key"]: item for item in snap["items"]}
+    assert by_key["llm_gateway_cooldown_seconds"]["value"] == 75
+    oai_fb = by_key["openai_api_fallbacks"]["value"][0]
+    assert oai_fb["id"] == "oai-bk-1"
+    assert oai_fb["api_base"] == "https://oai-backup.example.test/v1"
+    assert oai_fb["has_api_key"] is True
+    assert "api_key" not in oai_fb
+    assert oai_fb["model_map"] == {"gpt-5": "gpt-4.1", "*": "gpt-4o-mini"}
+
+    # Optional api_base is allowed for LLM fallbacks
+    gem_fb = by_key["google_api_fallbacks"]["value"][0]
+    assert gem_fb["api_base"] == ""
+    assert gem_fb["gateway_provider"] == ""
+    assert gem_fb["has_api_key"] is True
+
+    # Encrypted at rest in DB
+    async with app.state.db_manager.session(system=True) as sys_sess:
+        db_row = await sys_sess.scalar(
+            select(PlatformGatewaySettingModel).where(
+                PlatformGatewaySettingModel.setting_key == "openai_api_fallbacks"
+            )
+        )
+        assert db_row is not None
+        assert db_row.encrypted_value is not None
+        assert oai_secret not in db_row.encrypted_value
+        assert db_row.value_json is None
+
+    # Updating metadata with blank api_key preserves saved secret
+    upd_resp = await client.patch(
+        "/v1/platform/admin/gateways",
+        json={
+            "values": {
+                "openai_api_fallbacks": [
+                    {
+                        "id": "oai-bk-1",
+                        "name": "OpenAI Backup Renamed",
+                        "gateway_provider": "openai_responses",
+                        "api_base": "https://oai-backup.example.test/v1",
+                        "priority": 150,
+                        "enabled": True,
+                        "model_map": {"gpt-5": "gpt-4.1-mini"},
+                    }
+                ]
+            }
+        },
+    )
+    assert upd_resp.status_code == 200, upd_resp.text
+    assert app.state.settings.openai_api_fallbacks[0]["api_key"] == oai_secret
+    assert app.state.settings.openai_api_fallbacks[0]["name"] == "OpenAI Backup Renamed"
+    assert app.state.settings.openai_api_fallbacks[0]["gateway_provider"] == "openai_responses"
+
+    # Probe saved fallback by fallback_id uses decrypted stored secret
+    seen_auth: list[str] = []
+
+    async def _allow_remote(url: str, allow_private: bool = False) -> str:
+        return url
+
+    class _FakeProbeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url: str, headers=None):
+            seen_auth.append((headers or {}).get("Authorization", ""))
+            return httpx.Response(200, json={"data": [{"id": "gpt-4.1-mini"}]})
+
+    monkeypatch.setattr(
+        "saas_agent.api_gateway.routers.platform_gateways.async_validate_remote_url",
+        _allow_remote,
+    )
+    monkeypatch.setattr(
+        "saas_agent.api_gateway.routers.platform_gateways.httpx.AsyncClient",
+        _FakeProbeClient,
+    )
+    probe_resp = await client.post(
+        "/v1/platform/admin/gateways/probe",
+        json={"target": "openai", "fallback_id": "oai-bk-1"},
+    )
+    assert probe_resp.status_code == 200, probe_resp.text
+    assert probe_resp.json()["ok"] is True
+    assert probe_resp.json()["discovered_models"] == ["gpt-4.1-mini"]
+    assert seen_auth == [f"Bearer {oai_secret}"]
+
+    # Health endpoint reflects cooldown & reset clears it
+    await tracker.record_failure("platform_fallback:openai:oai-bk-1", "HTTP 503 upstream down")
+    health_resp = await client.get("/v1/platform/admin/gateways/llm-health")
+    assert health_resp.status_code == 200, health_resp.text
+    h_items = {it["channel_id"]: it for it in health_resp.json()["items"]}
+    assert h_items["platform_fallback:openai:oai-bk-1"]["status"] == "cooldown"
+    assert h_items["platform_fallback:openai:oai-bk-1"]["cooldown_remaining_seconds"] > 0
+
+    reset_resp = await client.post(
+        "/v1/platform/admin/gateways/llm-health/reset",
+        json={"channel_id": "platform_fallback:openai:oai-bk-1"},
+    )
+    assert reset_resp.status_code == 200, reset_resp.text
+    h_items_after = {it["channel_id"]: it for it in reset_resp.json()["items"]}
+    assert h_items_after["platform_fallback:openai:oai-bk-1"]["status"] == "healthy"
+
 
 

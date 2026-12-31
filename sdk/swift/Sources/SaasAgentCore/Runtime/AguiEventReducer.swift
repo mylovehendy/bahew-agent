@@ -50,6 +50,7 @@ public struct ToolCallState: Sendable, Equatable {
     public let result: JSONValue?
     public let isFinished: Bool
     public let subagentRunId: String?
+    public let displayName: String?
 
     public init(
         toolCallId: String,
@@ -58,12 +59,63 @@ public struct ToolCallState: Sendable, Equatable {
         argsJson: String = "",
         result: JSONValue? = nil,
         isFinished: Bool = false,
-        subagentRunId: String? = nil
+        subagentRunId: String? = nil,
+        displayName: String? = nil
     ) {
         self.toolCallId = toolCallId
         self.toolCallName = toolCallName
         self.parentMessageId = parentMessageId
         self.argsJson = argsJson
+        self.result = result
+        self.isFinished = isFinished
+        self.subagentRunId = subagentRunId
+        self.displayName = displayName
+    }
+}
+
+public struct ProviderNativeToolState: Sendable, Equatable {
+    public let callId: String
+    public let toolType: String
+    public let phase: String
+    public let status: String
+    public let query: String?
+    public let queries: [String]
+    public let sources: [JSONObject]
+    public let code: String?
+    public let arguments: String?
+    public let serverLabel: String?
+    public let toolName: String?
+    public let result: JSONObject?
+    public let isFinished: Bool
+    public let subagentRunId: String?
+
+    public init(
+        callId: String,
+        toolType: String,
+        phase: String = "in_progress",
+        status: String = "in_progress",
+        query: String? = nil,
+        queries: [String] = [],
+        sources: [JSONObject] = [],
+        code: String? = nil,
+        arguments: String? = nil,
+        serverLabel: String? = nil,
+        toolName: String? = nil,
+        result: JSONObject? = nil,
+        isFinished: Bool = false,
+        subagentRunId: String? = nil
+    ) {
+        self.callId = callId
+        self.toolType = toolType
+        self.phase = phase
+        self.status = status
+        self.query = query
+        self.queries = queries
+        self.sources = sources
+        self.code = code
+        self.arguments = arguments
+        self.serverLabel = serverLabel
+        self.toolName = toolName
         self.result = result
         self.isFinished = isFinished
         self.subagentRunId = subagentRunId
@@ -118,6 +170,8 @@ public struct RunUiState: Sendable, Equatable {
     public let messages: [StreamingTextMessage]
     public let reasoningMessages: [StreamingReasoningMessage]
     public let toolCalls: [ToolCallState]
+    public let toolDisplayNames: [String: String]
+    public let providerNativeTools: [ProviderNativeToolState]
     public let subagents: [String: SubagentBranchState]
     public let activities: [String: ActivitySurfaceState]
     public let sharedState: JSONValue
@@ -135,6 +189,8 @@ public struct RunUiState: Sendable, Equatable {
         messages: [StreamingTextMessage] = [],
         reasoningMessages: [StreamingReasoningMessage] = [],
         toolCalls: [ToolCallState] = [],
+        toolDisplayNames: [String: String] = [:],
+        providerNativeTools: [ProviderNativeToolState] = [],
         subagents: [String: SubagentBranchState] = [:],
         activities: [String: ActivitySurfaceState] = [:],
         sharedState: JSONValue = .object([:]),
@@ -151,6 +207,8 @@ public struct RunUiState: Sendable, Equatable {
         self.messages = messages
         self.reasoningMessages = reasoningMessages
         self.toolCalls = toolCalls
+        self.toolDisplayNames = toolDisplayNames
+        self.providerNativeTools = providerNativeTools
         self.subagents = subagents
         self.activities = activities
         self.sharedState = sharedState
@@ -190,6 +248,9 @@ public final class AguiEventReducer {
     private var reasoningById: [String: StreamingReasoningMessage] = [:]
     private var toolOrder: [String] = []
     private var toolsById: [String: ToolCallState] = [:]
+    private var toolDisplayNames: [String: String] = [:]
+    private var providerNativeOrder: [String] = []
+    private var providerNativeById: [String: ProviderNativeToolState] = [:]
     private var subagentsById: [String: SubagentBranchState] = [:]
     private var activitiesById: [String: ActivitySurfaceState] = [:]
     private var activeSteps: Set<String> = []
@@ -207,6 +268,11 @@ public final class AguiEventReducer {
         for t in initialState.toolCalls {
             toolOrder.append(t.toolCallId)
             toolsById[t.toolCallId] = t
+        }
+        toolDisplayNames = initialState.toolDisplayNames
+        for pnt in initialState.providerNativeTools {
+            providerNativeOrder.append(pnt.callId)
+            providerNativeById[pnt.callId] = pnt
         }
         subagentsById = initialState.subagents
         activitiesById = initialState.activities
@@ -322,18 +388,18 @@ public final class AguiEventReducer {
 
         case .toolCallStart(let tcId, let tcName, let parentId, _, let subId):
             if toolsById[tcId] == nil { toolOrder.append(tcId) }
-            toolsById[tcId] = ToolCallState(toolCallId: tcId, toolCallName: tcName, parentMessageId: parentId, subagentRunId: subId)
+            toolsById[tcId] = ToolCallState(toolCallId: tcId, toolCallName: tcName, parentMessageId: parentId, subagentRunId: subId, displayName: toolDisplayNames[tcName])
 
         case .toolCallArgs(let tcId, let delta, _, let subId):
             let prev = toolsById[tcId] ?? {
                 toolOrder.append(tcId)
                 return ToolCallState(toolCallId: tcId, toolCallName: "", subagentRunId: subId)
             }()
-            toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson + delta, result: prev.result, isFinished: prev.isFinished, subagentRunId: prev.subagentRunId)
+            toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson + delta, result: prev.result, isFinished: prev.isFinished, subagentRunId: prev.subagentRunId, displayName: prev.displayName)
 
         case .toolCallEnd(let tcId, _, _):
             if let prev = toolsById[tcId] {
-                toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson, result: prev.result, isFinished: true, subagentRunId: prev.subagentRunId)
+                toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson, result: prev.result, isFinished: true, subagentRunId: prev.subagentRunId, displayName: prev.displayName)
             }
 
         case .toolCallResult(_, let tcId, let content, _, _, let subId):
@@ -341,7 +407,7 @@ public final class AguiEventReducer {
                 toolOrder.append(tcId)
                 return ToolCallState(toolCallId: tcId, toolCallName: "", subagentRunId: subId)
             }()
-            toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson, result: content, isFinished: true, subagentRunId: prev.subagentRunId)
+            toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson, result: content, isFinished: true, subagentRunId: prev.subagentRunId, displayName: prev.displayName)
 
         case .stateSnapshot(let snap, _, _):
             sharedState = snap
@@ -391,7 +457,28 @@ public final class AguiEventReducer {
             errorCode = code
             errorMessage = msg
 
-        case .messagesSnapshot, .reasoningEncryptedValue, .custom, .raw, .unknown:
+        case .custom(let name, let value, _, let subId):
+            if name == "adk_tool_display_names",
+               let rawMap = value?.objectValue?["tool_display_names"]?.objectValue {
+                for (k, v) in rawMap {
+                    if let title = v.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                        toolDisplayNames[k] = title
+                    }
+                }
+                for (tcId, prev) in toolsById {
+                    if let title = toolDisplayNames[prev.toolCallName] {
+                        toolsById[tcId] = ToolCallState(toolCallId: prev.toolCallId, toolCallName: prev.toolCallName, parentMessageId: prev.parentMessageId, argsJson: prev.argsJson, result: prev.result, isFinished: prev.isFinished, subagentRunId: prev.subagentRunId, displayName: title)
+                    }
+                }
+            } else if name == "provider_native_tool_progress",
+                      let payload = value?.objectValue {
+                applyProviderNativeToolEvent(payload: payload, isResult: false, subagentRunId: subId)
+            } else if name == "provider_native_tool_result",
+                      let payload = value?.objectValue {
+                applyProviderNativeToolEvent(payload: payload, isResult: true, subagentRunId: subId)
+            }
+
+        case .messagesSnapshot, .reasoningEncryptedValue, .raw, .unknown:
             break
         }
 
@@ -404,6 +491,8 @@ public final class AguiEventReducer {
             messages: messageOrder.compactMap { messagesById[$0] },
             reasoningMessages: reasoningOrder.compactMap { reasoningById[$0] },
             toolCalls: toolOrder.compactMap { toolsById[$0] },
+            toolDisplayNames: toolDisplayNames,
+            providerNativeTools: providerNativeOrder.compactMap { providerNativeById[$0] },
             subagents: subagentsById,
             activities: activitiesById,
             sharedState: sharedState,
@@ -413,5 +502,180 @@ public final class AguiEventReducer {
             errorMessage: errorMessage
         )
         return state
+    }
+
+    private func applyProviderNativeToolEvent(payload: JSONObject, isResult: Bool, subagentRunId: String?) {
+        func nonEmptyString(_ val: JSONValue?) -> String? {
+            guard let s = val?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+                return nil
+            }
+            return s
+        }
+
+        guard let toolType = nonEmptyString(payload["tool_type"]) else { return }
+        if !isResult && toolType == "annotation" { return }
+
+        let item = payload["item"]?.objectValue ?? [:]
+        let action = payload["action"]?.objectValue ?? [:]
+        let itemAction = item["action"]?.objectValue ?? [:]
+
+        let resolvedCallId: String
+        if isResult {
+            if let explicit = nonEmptyString(payload["call_id"])
+                ?? nonEmptyString(payload["approval_request_id"])
+                ?? nonEmptyString(payload["item_id"]) {
+                resolvedCallId = explicit
+            } else if let existing = providerNativeOrder.first(where: {
+                if let cand = providerNativeById[$0] {
+                    return cand.toolType == toolType && cand.result == nil
+                }
+                return false
+            }) {
+                resolvedCallId = existing
+            } else {
+                resolvedCallId = "\(toolType)_\(providerNativeOrder.count)"
+            }
+        } else {
+            if let explicit = nonEmptyString(payload["call_id"])
+                ?? nonEmptyString(payload["item_id"])
+                ?? nonEmptyString(item["id"])
+                ?? nonEmptyString(payload["approval_request_id"]) {
+                resolvedCallId = explicit
+            } else if let outIdx = payload["output_index"]?.intValue {
+                resolvedCallId = "\(toolType)_\(outIdx)"
+            } else if let outIdxStr = nonEmptyString(payload["output_index"]) {
+                resolvedCallId = "\(toolType)_\(outIdxStr)"
+            } else if let existing = providerNativeOrder.first(where: {
+                if let cand = providerNativeById[$0] {
+                    return cand.toolType == toolType && !cand.isFinished
+                }
+                return false
+            }) {
+                resolvedCallId = existing
+            } else {
+                resolvedCallId = "\(toolType)_\(providerNativeOrder.count)"
+            }
+        }
+
+        let prev = providerNativeById[resolvedCallId]
+        if prev == nil {
+            providerNativeOrder.append(resolvedCallId)
+        }
+
+        var queries = prev?.queries ?? []
+        func addQuery(_ val: JSONValue?) {
+            if let s = nonEmptyString(val) {
+                if !queries.contains(s) { queries.append(s) }
+            } else if let arr = val?.arrayValue {
+                for entry in arr {
+                    if let s = nonEmptyString(entry), !queries.contains(s) {
+                        queries.append(s)
+                    }
+                }
+            }
+        }
+        addQuery(payload["query"])
+        addQuery(payload["queries"])
+        addQuery(action["query"])
+        addQuery(action["queries"])
+        addQuery(itemAction["query"])
+        addQuery(itemAction["queries"])
+        addQuery(item["queries"])
+
+        var sources = prev?.sources ?? []
+        func sourceKey(_ obj: JSONObject) -> String {
+            if let u = nonEmptyString(obj["url"]) { return u }
+            if let fid = nonEmptyString(obj["file_id"]) { return fid }
+            return obj.keys.sorted().map { "\($0):\(obj[$0]!)" }.joined(separator: ",")
+        }
+        var seenSourceKeys = Set(sources.map(sourceKey))
+        func addSources(_ val: JSONValue?) {
+            guard let arr = val?.arrayValue else { return }
+            for entry in arr {
+                guard let obj = entry.objectValue else { continue }
+                let sk = sourceKey(obj)
+                if !seenSourceKeys.contains(sk) {
+                    seenSourceKeys.insert(sk)
+                    sources.append(obj)
+                }
+            }
+        }
+        addSources(payload["sources"])
+        addSources(action["sources"])
+        addSources(itemAction["sources"])
+        addSources(item["results"])
+
+        let rawPhase = nonEmptyString(payload["phase"]) ?? (isResult ? "completed" : "in_progress")
+        var code = prev?.code
+        if rawPhase == "code_delta", let delta = payload["delta"]?.stringValue {
+            code = (code ?? "") + delta
+        } else if let c = payload["code"]?.stringValue {
+            code = c
+        } else if let c = item["code"]?.stringValue {
+            code = c
+        }
+
+        var args = prev?.arguments
+        if rawPhase == "arguments_delta", let delta = payload["delta"]?.stringValue {
+            args = (args ?? "") + delta
+        } else if let a = payload["arguments"]?.stringValue {
+            args = a
+        } else if let a = item["arguments"]?.stringValue {
+            args = a
+        }
+
+        let serverLabel = nonEmptyString(payload["server_label"])
+            ?? nonEmptyString(item["server_label"])
+            ?? prev?.serverLabel
+        let toolName = nonEmptyString(payload["name"])
+            ?? nonEmptyString(item["name"])
+            ?? prev?.toolName
+
+        let rawStatus = (nonEmptyString(payload["status"]) ?? "").lowercased()
+        let status: String
+        let phase: String
+        var result = prev?.result
+        let isFinished: Bool
+
+        if isResult {
+            status = rawStatus.isEmpty ? "completed" : rawStatus
+            phase = status == "failed" ? "failed" : "completed"
+            result = payload
+            isFinished = true
+        } else {
+            if rawPhase == "failed" || rawStatus == "failed" {
+                status = "failed"
+            } else if rawPhase == "completed" || rawPhase == "done" || rawStatus == "completed" {
+                status = "completed"
+            } else if prev?.isFinished == true {
+                status = prev?.status ?? "in_progress"
+            } else {
+                status = "in_progress"
+            }
+            phase = rawPhase
+            isFinished = (prev?.isFinished == true)
+                || phase == "completed" || phase == "done" || phase == "failed"
+                || status == "completed" || status == "failed"
+            if phase == "done" && !item.isEmpty && result == nil {
+                result = item
+            }
+        }
+
+        providerNativeById[resolvedCallId] = ProviderNativeToolState(
+            callId: resolvedCallId,
+            toolType: toolType,
+            phase: phase,
+            status: status,
+            query: queries.first,
+            queries: queries,
+            sources: sources,
+            code: code,
+            arguments: args,
+            serverLabel: serverLabel,
+            toolName: toolName,
+            result: result,
+            isFinished: isFinished,
+            subagentRunId: prev?.subagentRunId ?? subagentRunId
+        )
     }
 }

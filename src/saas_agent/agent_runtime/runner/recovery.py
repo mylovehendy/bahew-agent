@@ -544,6 +544,9 @@ class _RecoveryMixin:
             session_binding=session_binding,
             emit_state_snapshots=True,
             emit_messages_snapshot=bool(agent_cfg.get("emit_messages_snapshot", False)),
+            streaming_function_call_arguments=bool(
+                agent_cfg.get("streaming_function_call_arguments", True)
+            ),
             abort_signal=abort_signal,
         ):
             yield evt
@@ -657,6 +660,9 @@ class _RecoveryMixin:
             session_binding=session_binding,
             emit_state_snapshots=True,
             emit_messages_snapshot=bool(agent_cfg.get("emit_messages_snapshot", False)),
+            streaming_function_call_arguments=bool(
+                agent_cfg.get("streaming_function_call_arguments", True)
+            ),
             abort_signal=abort_signal,
         ):
             yield evt

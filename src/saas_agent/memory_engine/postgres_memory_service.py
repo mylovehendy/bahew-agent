@@ -623,11 +623,14 @@ class PostgresMemoryService(BaseMemoryService):
         provider_key = provider.lower()
         async with self._db.session(app_id=app_id) as db_session:
             cred = await db_session.scalar(
-                select(AppCredentialModel).where(
+                select(AppCredentialModel)
+                .where(
                     AppCredentialModel.app_id == app_id,
                     AppCredentialModel.provider == provider_key,
                     AppCredentialModel.is_active.is_(True),
                 )
+                .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                .limit(1)
             )
             if cred is None and provider_key in (
                 "openai_native",
@@ -639,11 +642,14 @@ class PostgresMemoryService(BaseMemoryService):
                 "litellm",
             ):
                 cred = await db_session.scalar(
-                    select(AppCredentialModel).where(
+                    select(AppCredentialModel)
+                    .where(
                         AppCredentialModel.app_id == app_id,
                         AppCredentialModel.provider == "openai",
                         AppCredentialModel.is_active.is_(True),
                     )
+                    .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                    .limit(1)
                 )
             if cred is None:
                 return None, None

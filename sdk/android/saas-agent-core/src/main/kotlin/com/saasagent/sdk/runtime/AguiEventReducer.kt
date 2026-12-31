@@ -3,8 +3,11 @@ package com.saasagent.sdk.runtime
 import com.saasagent.sdk.protocol.AguiEvent
 import com.saasagent.sdk.protocol.AguiInterrupt
 import com.saasagent.sdk.protocol.AguiTokenUsage
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 data class StreamingTextMessage(
     val messageId: String,
@@ -27,6 +30,24 @@ data class ToolCallState(
     val parentMessageId: String? = null,
     val argsJson: String = "",
     val result: JsonElement? = null,
+    val isFinished: Boolean = false,
+    val subagentRunId: String? = null,
+    val displayName: String? = null,
+)
+
+data class ProviderNativeToolState(
+    val callId: String,
+    val toolType: String,
+    val phase: String = "in_progress",
+    val status: String = "in_progress",
+    val query: String? = null,
+    val queries: List<String> = emptyList(),
+    val sources: List<JsonObject> = emptyList(),
+    val code: String? = null,
+    val arguments: String? = null,
+    val serverLabel: String? = null,
+    val toolName: String? = null,
+    val result: JsonObject? = null,
     val isFinished: Boolean = false,
     val subagentRunId: String? = null,
 )
@@ -68,6 +89,8 @@ data class RunUiState(
     val messages: List<StreamingTextMessage> = emptyList(),
     val reasoningMessages: List<StreamingReasoningMessage> = emptyList(),
     val toolCalls: List<ToolCallState> = emptyList(),
+    val toolDisplayNames: Map<String, String> = emptyMap(),
+    val providerNativeTools: List<ProviderNativeToolState> = emptyList(),
     val subagents: Map<String, SubagentBranchState> = emptyMap(),
     val activities: Map<String, ActivitySurfaceState> = emptyMap(),
     val sharedState: JsonElement = JsonObject(emptyMap()),
@@ -121,9 +144,31 @@ class AguiEventReducer(initialState: RunUiState = RunUiState()) {
     private val messagesById = linkedMapOf<String, StreamingTextMessage>()
     private val reasoningById = linkedMapOf<String, StreamingReasoningMessage>()
     private val toolsById = linkedMapOf<String, ToolCallState>()
+    private val toolDisplayNames = linkedMapOf<String, String>()
+    private val providerNativeToolsById = linkedMapOf<String, ProviderNativeToolState>()
     private val subagentsById = linkedMapOf<String, SubagentBranchState>()
     private val activitiesById = linkedMapOf<String, ActivitySurfaceState>()
     private val activeSteps = linkedSetOf<String>()
+
+    init {
+        for (m in initialState.messages) {
+            messageOrder.add(m.messageId)
+            messagesById[m.messageId] = m
+        }
+        for (r in initialState.reasoningMessages) {
+            reasoningById[r.messageId] = r
+        }
+        for (t in initialState.toolCalls) {
+            toolsById[t.toolCallId] = t
+        }
+        toolDisplayNames.putAll(initialState.toolDisplayNames)
+        for (pnt in initialState.providerNativeTools) {
+            providerNativeToolsById[pnt.callId] = pnt
+        }
+        subagentsById.putAll(initialState.subagents)
+        activitiesById.putAll(initialState.activities)
+        activeSteps.addAll(initialState.activeSteps)
+    }
 
     fun snapshot(): RunUiState = state
 
@@ -258,6 +303,7 @@ class AguiEventReducer(initialState: RunUiState = RunUiState()) {
                     toolCallName = event.toolCallName,
                     parentMessageId = event.parentMessageId,
                     subagentRunId = event.subagentRunId,
+                    displayName = toolDisplayNames[event.toolCallName],
                 )
             }
 
@@ -362,9 +408,53 @@ class AguiEventReducer(initialState: RunUiState = RunUiState()) {
                 errorMessage = event.message
             }
 
+            is AguiEvent.Custom -> {
+                when (event.name) {
+                    "adk_tool_display_names" -> {
+                        val rawMap = (event.value as? JsonObject)?.get("tool_display_names") as? JsonObject
+                        if (rawMap != null) {
+                            for ((k, v) in rawMap) {
+                                val prim = v as? JsonPrimitive
+                                val title = if (prim != null && prim.isString) prim.content.trim() else null
+                                if (!title.isNullOrEmpty()) {
+                                    toolDisplayNames[k] = title
+                                }
+                            }
+                            for ((tcId, tc) in toolsById.entries.toList()) {
+                                val title = toolDisplayNames[tc.toolCallName]
+                                if (title != null) {
+                                    toolsById[tcId] = tc.copy(displayName = title)
+                                }
+                            }
+                        }
+                    }
+
+                    "provider_native_tool_progress" -> {
+                        val payload = event.value as? JsonObject
+                        if (payload != null) {
+                            applyProviderNativeToolEvent(
+                                payload = payload,
+                                isResult = false,
+                                subagentRunId = event.subagentRunId,
+                            )
+                        }
+                    }
+
+                    "provider_native_tool_result" -> {
+                        val payload = event.value as? JsonObject
+                        if (payload != null) {
+                            applyProviderNativeToolEvent(
+                                payload = payload,
+                                isResult = true,
+                                subagentRunId = event.subagentRunId,
+                            )
+                        }
+                    }
+                }
+            }
+
             is AguiEvent.MessagesSnapshot,
             is AguiEvent.ReasoningEncryptedValue,
-            is AguiEvent.Custom,
             is AguiEvent.Raw,
             is AguiEvent.Unknown -> Unit
         }
@@ -378,6 +468,8 @@ class AguiEventReducer(initialState: RunUiState = RunUiState()) {
             messages = messageOrder.mapNotNull { messagesById[it] },
             reasoningMessages = reasoningById.values.toList(),
             toolCalls = toolsById.values.toList(),
+            toolDisplayNames = toolDisplayNames.toMap(),
+            providerNativeTools = providerNativeToolsById.values.toList(),
             subagents = subagentsById.toMap(),
             activities = activitiesById.toMap(),
             sharedState = sharedState,
@@ -387,5 +479,153 @@ class AguiEventReducer(initialState: RunUiState = RunUiState()) {
             errorMessage = errorMessage,
         )
         return state
+    }
+
+    private fun applyProviderNativeToolEvent(
+        payload: JsonObject,
+        isResult: Boolean,
+        subagentRunId: String?,
+    ) {
+        fun nonEmptyString(el: JsonElement?): String? {
+            val prim = el as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            return prim.content.trim().ifEmpty { null }
+        }
+
+        val toolType = nonEmptyString(payload["tool_type"]) ?: return
+        if (!isResult && toolType == "annotation") return
+
+        val item = (payload["item"] as? JsonObject) ?: JsonObject(emptyMap())
+        val action = (payload["action"] as? JsonObject) ?: JsonObject(emptyMap())
+        val itemAction = (item["action"] as? JsonObject) ?: JsonObject(emptyMap())
+
+        val callId = if (isResult) {
+            nonEmptyString(payload["call_id"])
+                ?: nonEmptyString(payload["approval_request_id"])
+                ?: nonEmptyString(payload["item_id"])
+                ?: providerNativeToolsById.values.firstOrNull { it.toolType == toolType && it.result == null }?.callId
+        } else {
+            val outIdxStr = (payload["output_index"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            nonEmptyString(payload["call_id"])
+                ?: nonEmptyString(payload["item_id"])
+                ?: nonEmptyString(item["id"])
+                ?: nonEmptyString(payload["approval_request_id"])
+                ?: outIdxStr?.let { "${toolType}_$it" }
+                ?: providerNativeToolsById.values.firstOrNull { it.toolType == toolType && !it.isFinished }?.callId
+        } ?: "${toolType}_${providerNativeToolsById.size}"
+
+        val prev = providerNativeToolsById[callId]
+
+        val queries = prev?.queries?.toMutableList() ?: mutableListOf()
+        fun addQuery(el: JsonElement?) {
+            when (el) {
+                is JsonPrimitive -> if (el.isString) {
+                    val q = el.content.trim()
+                    if (q.isNotEmpty() && q !in queries) queries.add(q)
+                }
+                is JsonArray -> for (entry in el) {
+                    val prim = entry as? JsonPrimitive
+                    if (prim != null && prim.isString) {
+                        val q = prim.content.trim()
+                        if (q.isNotEmpty() && q !in queries) queries.add(q)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        addQuery(payload["query"])
+        addQuery(payload["queries"])
+        addQuery(action["query"])
+        addQuery(action["queries"])
+        addQuery(itemAction["query"])
+        addQuery(itemAction["queries"])
+        addQuery(item["queries"])
+
+        val sources = prev?.sources?.toMutableList() ?: mutableListOf()
+        fun sourceKey(obj: JsonObject): String =
+            nonEmptyString(obj["url"]) ?: nonEmptyString(obj["file_id"]) ?: obj.toString()
+        val seenSourceKeys = sources.map { sourceKey(it) }.toMutableSet()
+        fun addSources(el: JsonElement?) {
+            val arr = el as? JsonArray ?: return
+            for (entry in arr) {
+                val obj = entry as? JsonObject ?: continue
+                val sk = sourceKey(obj)
+                if (seenSourceKeys.add(sk)) {
+                    sources.add(obj)
+                }
+            }
+        }
+        addSources(payload["sources"])
+        addSources(action["sources"])
+        addSources(itemAction["sources"])
+        addSources(item["results"])
+
+        val rawPhase = nonEmptyString(payload["phase"]) ?: if (isResult) "completed" else "in_progress"
+        val deltaStr = (payload["delta"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        val code = when {
+            rawPhase == "code_delta" && deltaStr != null -> (prev?.code ?: "") + deltaStr
+            (payload["code"] as? JsonPrimitive)?.isString == true -> (payload["code"] as JsonPrimitive).content
+            (item["code"] as? JsonPrimitive)?.isString == true -> (item["code"] as JsonPrimitive).content
+            else -> prev?.code
+        }
+
+        val arguments = when {
+            rawPhase == "arguments_delta" && deltaStr != null -> (prev?.arguments ?: "") + deltaStr
+            (payload["arguments"] as? JsonPrimitive)?.isString == true -> (payload["arguments"] as JsonPrimitive).content
+            (item["arguments"] as? JsonPrimitive)?.isString == true -> (item["arguments"] as JsonPrimitive).content
+            else -> prev?.arguments
+        }
+
+        val serverLabel = nonEmptyString(payload["server_label"])
+            ?: nonEmptyString(item["server_label"])
+            ?: prev?.serverLabel
+        val toolName = nonEmptyString(payload["name"])
+            ?: nonEmptyString(item["name"])
+            ?: prev?.toolName
+
+        val rawStatus = nonEmptyString(payload["status"])?.lowercase().orEmpty()
+        val status: String
+        val phase: String
+        var result: JsonObject? = prev?.result
+        val isFinished: Boolean
+
+        if (isResult) {
+            status = rawStatus.ifEmpty { "completed" }
+            phase = if (status == "failed") "failed" else "completed"
+            result = payload
+            isFinished = true
+        } else {
+            status = when {
+                rawPhase == "failed" || rawStatus == "failed" -> "failed"
+                rawPhase == "completed" || rawPhase == "done" || rawStatus == "completed" -> "completed"
+                prev?.isFinished == true -> prev.status
+                else -> "in_progress"
+            }
+            phase = rawPhase
+            isFinished = (prev?.isFinished == true) ||
+                phase in setOf("completed", "done", "failed") ||
+                status in setOf("completed", "failed")
+            if (phase == "done" && item.isNotEmpty() && result == null) {
+                result = item
+            }
+        }
+
+        providerNativeToolsById[callId] = ProviderNativeToolState(
+            callId = callId,
+            toolType = toolType,
+            phase = phase,
+            status = status,
+            query = queries.firstOrNull(),
+            queries = queries,
+            sources = sources,
+            code = code,
+            arguments = arguments,
+            serverLabel = serverLabel,
+            toolName = toolName,
+            result = result,
+            isFinished = isFinished,
+            subagentRunId = prev?.subagentRunId ?: subagentRunId,
+        )
     }
 }

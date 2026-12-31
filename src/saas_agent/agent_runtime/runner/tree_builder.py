@@ -277,6 +277,17 @@ class _AgentTreeBuilderMixin:
                     key=lambda item: (item[0][0], item[0][1] or ""),
                 ):
                     cred_parts.append(f"{c_prov}:{c_mod or ''}:{c_key or ''}|{c_base or ''}")
+                gateway_pools = getattr(provider_credentials, "gateway_pools", None)
+                if isinstance(gateway_pools, dict):
+                    for (p_prov, p_mod), pool in sorted(
+                        gateway_pools.items(),
+                        key=lambda item: (item[0][0], item[0][1] or ""),
+                    ):
+                        for ep in pool or ():
+                            cred_parts.append(
+                                f"pool:{p_prov}:{p_mod or ''}:{ep.channel_id}:{ep.provider}:"
+                                f"{ep.upstream_model_name}:{ep.priority}:{ep.api_key or ''}|{ep.api_base or ''}"
+                            )
             cred_hash = hashlib.sha256("\n".join(cred_parts).encode("utf-8")).hexdigest()[:16]
             spec_payload = json.dumps(
                 {

@@ -109,4 +109,190 @@ final class ProtocolAndReducerTests: XCTestCase {
         XCTAssertTrue(WebhookVerifier.verifySignature(secret: "sec", signatureHeader: header, timestamp: ts, rawBody: body))
         XCTAssertFalse(WebhookVerifier.verifySignature(secret: "bad", signatureHeader: header, timestamp: ts, rawBody: body))
     }
+
+    func testReducerAppliesAdkToolDisplayNames() {
+        let reducer = AguiEventReducer()
+        _ = reducer.apply(seq: 1, event: .toolCallStart(toolCallId: "tc_1", toolCallName: "fetch_orders", parentMessageId: nil, timestamp: nil, subagentRunId: nil))
+        let s1 = reducer.apply(
+            seq: 2,
+            event: .custom(
+                name: "adk_tool_display_names",
+                value: .object(["tool_display_names": .object(["fetch_orders": .string("Fetch Orders"), "list_items": .string("List Items")])]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        XCTAssertEqual(s1.toolDisplayNames["fetch_orders"], "Fetch Orders")
+        XCTAssertEqual(s1.toolCalls[0].displayName, "Fetch Orders")
+
+        let s2 = reducer.apply(seq: 3, event: .toolCallStart(toolCallId: "tc_2", toolCallName: "list_items", parentMessageId: nil, timestamp: nil, subagentRunId: nil))
+        XCTAssertEqual(s2.toolCalls[1].displayName, "List Items")
+    }
+
+    func testReducerAppliesProviderNativeToolProgressAndResult() {
+        let reducer = AguiEventReducer()
+        let s1 = reducer.apply(
+            seq: 1,
+            event: .custom(
+                name: "provider_native_tool_progress",
+                value: .object([
+                    "tool_type": .string("web_search"),
+                    "phase": .string("searching"),
+                    "item_id": .string("ws_1"),
+                    "output_index": .int(0),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        XCTAssertEqual(s1.providerNativeTools.count, 1)
+        XCTAssertEqual(s1.providerNativeTools[0].callId, "ws_1")
+        XCTAssertEqual(s1.providerNativeTools[0].status, "in_progress")
+        XCTAssertFalse(s1.providerNativeTools[0].isFinished)
+
+        let sAnn = reducer.apply(
+            seq: 2,
+            event: .custom(
+                name: "provider_native_tool_progress",
+                value: .object([
+                    "tool_type": .string("annotation"),
+                    "phase": .string("added"),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        XCTAssertEqual(sAnn.providerNativeTools.count, 1)
+
+        _ = reducer.apply(
+            seq: 3,
+            event: .custom(
+                name: "provider_native_tool_progress",
+                value: .object([
+                    "tool_type": .string("code_interpreter"),
+                    "phase": .string("code_delta"),
+                    "item_id": .string("ci_1"),
+                    "delta": .string("print("),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        let sCode = reducer.apply(
+            seq: 4,
+            event: .custom(
+                name: "provider_native_tool_progress",
+                value: .object([
+                    "tool_type": .string("code_interpreter"),
+                    "phase": .string("code_delta"),
+                    "item_id": .string("ci_1"),
+                    "delta": .string("42)"),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        XCTAssertEqual(sCode.providerNativeTools.first(where: { $0.callId == "ci_1" })?.code, "print(42)")
+
+        let sDone = reducer.apply(
+            seq: 5,
+            event: .custom(
+                name: "provider_native_tool_progress",
+                value: .object([
+                    "tool_type": .string("web_search"),
+                    "phase": .string("done"),
+                    "item": .object([
+                        "id": .string("ws_1"),
+                        "status": .string("completed"),
+                        "action": .object([
+                            "query": .string("adk python"),
+                            "sources": .array([.object(["url": .string("https://example.com"), "title": .string("Ex")])]),
+                        ]),
+                    ]),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        let ws = sDone.providerNativeTools.first(where: { $0.callId == "ws_1" })
+        XCTAssertEqual(ws?.query, "adk python")
+        XCTAssertEqual(ws?.sources.count, 1)
+        XCTAssertEqual(ws?.isFinished, true)
+
+        let sRes = reducer.apply(
+            seq: 6,
+            event: .custom(
+                name: "provider_native_tool_result",
+                value: .object([
+                    "tool_type": .string("web_search"),
+                    "call_id": .string("ws_1"),
+                    "status": .string("completed"),
+                    "action": .object([
+                        "query": .string("adk python"),
+                        "sources": .array([.object(["url": .string("https://example.com"), "title": .string("Ex")])]),
+                    ]),
+                ]),
+                timestamp: nil,
+                subagentRunId: nil
+            )
+        )
+        XCTAssertEqual(sRes.providerNativeTools.first(where: { $0.callId == "ws_1" })?.sources.count, 1)
+        XCTAssertNotNil(sRes.providerNativeTools.first(where: { $0.callId == "ws_1" })?.result)
+
+        let hydrated = AguiEventReducer(initialState: sRes)
+        XCTAssertEqual(hydrated.snapshot().providerNativeTools.count, 2)
+    }
+
+    func testReducerReplaysBackendGoldenNativeToolsTape() throws {
+        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        var tapeURL: URL?
+        for _ in 0..<8 {
+            let cand = dir.appendingPathComponent("tests/fixtures/agui_golden_streams/openai_responses_native_tools.jsonl")
+            if FileManager.default.fileExists(atPath: cand.path) {
+                tapeURL = cand
+                break
+            }
+            dir = dir.deletingLastPathComponent()
+        }
+        let resolvedURL = try XCTUnwrap(tapeURL, "Golden event tape fixture not found")
+        let content = try String(contentsOf: resolvedURL, encoding: .utf8)
+        let reducer = AguiEventReducer()
+
+        for line in content.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let rawObj = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any]
+            let seq = (rawObj?["seq"] as? NSNumber)?.intValue
+            let evDict = try XCTUnwrap(rawObj?["event"] as? [String: Any])
+            let evData = try JSONSerialization.data(withJSONObject: evDict)
+            let event = AguiEventParser.parse(data: evData)
+            if case .unknown = event {
+                XCTFail("Unexpected unknown event: \(trimmed)")
+            }
+            _ = reducer.apply(seq: seq, event: event)
+        }
+
+        let state = reducer.snapshot()
+        XCTAssertEqual(state.phase, .completed)
+        XCTAssertEqual(state.messages.count, 1)
+        XCTAssertEqual(state.messages[0].text, "Here are the results.")
+        XCTAssertTrue(state.messages[0].isComplete)
+
+        XCTAssertEqual(state.providerNativeTools.count, 2)
+        let ws = try XCTUnwrap(state.providerNativeTools.first(where: { $0.callId == "ws_e2e_1" }))
+        XCTAssertEqual(ws.toolType, "web_search")
+        XCTAssertEqual(ws.query, "ADK streaming events")
+        XCTAssertEqual(ws.sources.count, 1)
+        XCTAssertNotNil(ws.result)
+        XCTAssertTrue(ws.isFinished)
+
+        let ci = try XCTUnwrap(state.providerNativeTools.first(where: { $0.callId == "ci_e2e_1" }))
+        XCTAssertEqual(ci.toolType, "code_interpreter")
+        XCTAssertEqual(ci.code, "x = 1\nprint(x + 1)")
+        XCTAssertNotNil(ci.result)
+        XCTAssertTrue(ci.isFinished)
+
+        XCTAssertFalse(state.progressActivities.isEmpty)
+        XCTAssertEqual(state.toolDisplayNames["fetch_orders"], "Fetch Orders")
+    }
 }

@@ -401,3 +401,49 @@ test("LiveVoiceSessionController supports mute, routes, levels, errors, go_away,
   assert.equal(controller.state.value.phase, LiveVoicePhase.ERROR);
   assert.equal(controller.state.value.errorCode, "AUDIO_PERMISSION_DENIED");
 });
+
+test("LiveVoiceSessionController tracks turn_complete_reason, usage, and avatar video frames", () => {
+  const ws = makeWsClient();
+  const audio = new FakeLiveAudioEngine();
+  const controller = new LiveVoiceSessionController({ wsClient: ws, audioEngine: audio });
+
+  controller.handleServerMessage({
+    type: "live_agui_event",
+    liveId: "live-5",
+    runId: "run-5",
+    seq: 1,
+    ephemeral: false,
+    event: {
+      type: "CUSTOM",
+      name: "adk_live_turn_complete",
+      value: { turn_complete: true, turn_complete_reason: "RESPONSE_REJECTED" },
+    },
+  });
+  controller.handleServerMessage({
+    type: "live_agui_event",
+    liveId: "live-5",
+    runId: "run-5",
+    seq: 2,
+    ephemeral: true,
+    event: {
+      type: "CUSTOM",
+      name: "adk_live_usage",
+      value: { prompt_tokens: 100, output_tokens: 50, total_tokens: 150 },
+    },
+  });
+  controller.handleServerMessage({
+    type: "live_agui_event",
+    liveId: "live-5",
+    runId: "run-5",
+    seq: 3,
+    ephemeral: true,
+    event: {
+      type: "CUSTOM",
+      name: "adk_live_video",
+      value: { mime_type: "video/mp4", data_base64: "AAAA" },
+    },
+  });
+  assert.equal(controller.state.value.lastTurnCompleteReason, "RESPONSE_REJECTED");
+  assert.equal(controller.state.value.lastUsage?.total_tokens, 150);
+  assert.equal(controller.state.value.lastVideoFrame?.mime_type, "video/mp4");
+});

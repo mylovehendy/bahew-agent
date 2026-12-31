@@ -37,6 +37,9 @@ public struct LiveVoiceUiState: Sendable, Equatable {
     public var liveArchitecture: String?
     public var audioTransport: String?
     public var interactionStatus: String?
+    public var lastTurnCompleteReason: String?
+    public var lastUsage: JSONObject?
+    public var lastVideoFrame: JSONObject?
     public var resumptionHandle: String?
     public var goAwayWarning: Bool
     public var isMuted: Bool
@@ -55,6 +58,9 @@ public struct LiveVoiceUiState: Sendable, Equatable {
         liveArchitecture: String? = nil,
         audioTransport: String? = nil,
         interactionStatus: String? = nil,
+        lastTurnCompleteReason: String? = nil,
+        lastUsage: JSONObject? = nil,
+        lastVideoFrame: JSONObject? = nil,
         resumptionHandle: String? = nil,
         goAwayWarning: Bool = false,
         isMuted: Bool = false,
@@ -72,6 +78,9 @@ public struct LiveVoiceUiState: Sendable, Equatable {
         self.liveArchitecture = liveArchitecture
         self.audioTransport = audioTransport
         self.interactionStatus = interactionStatus
+        self.lastTurnCompleteReason = lastTurnCompleteReason
+        self.lastUsage = lastUsage
+        self.lastVideoFrame = lastVideoFrame
         self.resumptionHandle = resumptionHandle
         self.goAwayWarning = goAwayWarning
         self.isMuted = isMuted
@@ -341,11 +350,23 @@ public final class LiveVoiceSessionController: @unchecked Sendable {
                     }
                 }
             case "adk_live_turn_complete":
+                let reason = payload["turn_complete_reason"]?.stringValue
                 updateState { s in
+                    if let reason, !reason.isEmpty {
+                        s.lastTurnCompleteReason = reason
+                    }
                     guard s.interactionStatus != "IN_PROGRESS" else { return }
                     s.phase = .listening
                     s.activeToolName = nil
                     s.interactionStatus = nil
+                }
+            case "adk_live_usage":
+                if !payload.isEmpty {
+                    updateState { $0.lastUsage = payload }
+                }
+            case "adk_live_video":
+                if !payload.isEmpty {
+                    updateState { $0.lastVideoFrame = payload }
                 }
             case "adk_live_session_resumption":
                 if let handle = payload["new_handle"]?.stringValue ?? payload["newHandle"]?.stringValue,

@@ -962,3 +962,540 @@ async def test_non_stream_falls_back_to_streaming_on_no_available_accounts_and_s
     with pytest.raises(openai.AuthenticationError):
         _ = [item async for item in llm.generate_content_async(llm_req, stream=False)]
     assert len(client_auth.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_runner_e2e_streams_native_tool_progress_and_activity_snapshot_before_text(
+    app_client: tuple[Any, httpx.AsyncClient],
+) -> None:
+    """Verify full ADK Runner + BaseLlmFlow does NOT drop native tool progress or FC end frames."""
+    from saas_agent.agent_runtime.plugins import AguiProtocolBridgePlugin, SubagentEventTracker
+
+    app, _client = app_client
+    app_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    agent_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+
+    agent_model = AgentModel(
+        id=agent_id,
+        app_id=app_id,
+        slug="native-stream-e2e-agent",
+        name="Native Stream E2E Agent",
+        template_type="llm_assistant",
+        system_instruction="Use web search and code interpreter.",
+        model_provider="openai_responses",
+        model_name="gpt-5",
+        temperature=0.2,
+        enabled_tools=["web_search", "code_interpreter"],
+        mcp_servers=[],
+        skills=[],
+        plugins=[],
+        memory_enabled=False,
+        config={"enable_agui_frontend_tools": False},
+    )
+
+    runner_adapter: ADKRunnerAdapter = app.state.runner_adapter
+    session_adapter: AppScopedSessionAdapter = app.state.session_adapter
+    binding = AdkSessionBindingModel(
+        app_id=app_id,
+        user_id=user_id,
+        conversation_id=conv_id,
+        adk_app_name="app_native_stream_e2e",
+        adk_user_id="user_native_stream_e2e",
+        adk_session_id=f"sess_{uuid.uuid4().hex[:8]}",
+    )
+    await session_adapter.adk_db_service.create_session(
+        app_name=binding.adk_app_name,
+        user_id=binding.adk_user_id,
+        session_id=binding.adk_session_id,
+    )
+
+    adk_agent = runner_adapter.build_adk_agent_tree(agent_model, api_key="sk-test")
+    assert isinstance(adk_agent.model, SaasOpenAIResponsesLlm)
+
+    stream_events = [
+        {"type": "response.created", "response": {"id": "resp_e2e_1", "model": "gpt-5"}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "web_search_call", "id": "ws_e2e_1", "status": "in_progress"},
+        },
+        {
+            "type": "response.web_search_call.in_progress",
+            "output_index": 0,
+            "item_id": "ws_e2e_1",
+        },
+        {
+            "type": "response.web_search_call.searching",
+            "output_index": 0,
+            "item_id": "ws_e2e_1",
+        },
+        {
+            "type": "response.web_search_call.completed",
+            "output_index": 0,
+            "item_id": "ws_e2e_1",
+        },
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "web_search_call",
+                "id": "ws_e2e_1",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "ADK streaming events",
+                    "sources": [{"url": "https://google.github.io/adk-docs/", "title": "ADK Docs"}],
+                },
+            },
+        },
+        {
+            "type": "response.code_interpreter_call.in_progress",
+            "output_index": 1,
+            "item_id": "ci_e2e_1",
+        },
+        {
+            "type": "response.code_interpreter_call_code.delta",
+            "output_index": 1,
+            "item_id": "ci_e2e_1",
+            "delta": "x = 1\n",
+        },
+        {
+            "type": "response.code_interpreter_call_code.delta",
+            "output_index": 1,
+            "item_id": "ci_e2e_1",
+            "delta": "print(x + 1)",
+        },
+        {
+            "type": "response.code_interpreter_call.completed",
+            "output_index": 1,
+            "item_id": "ci_e2e_1",
+        },
+        {
+            "type": "response.image_generation_call.partial_image",
+            "output_index": 2,
+            "item_id": "img_e2e_1",
+            "partial_image_index": 0,
+            "partial_image_b64": "AAAA",
+        },
+        {
+            "type": "response.output_text.delta",
+            "output_index": 3,
+            "content_index": 0,
+            "delta": "Here are the results.",
+        },
+        {
+            "type": "response.output_text.annotation.added",
+            "output_index": 3,
+            "content_index": 0,
+            "annotation_index": 0,
+            "annotation": {
+                "type": "url_citation",
+                "url": "https://google.github.io/adk-docs/",
+                "title": "ADK Docs",
+            },
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_e2e_1",
+                "model": "gpt-5",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "web_search_call",
+                        "id": "ws_e2e_1",
+                        "status": "completed",
+                        "action": {
+                            "type": "search",
+                            "query": "ADK streaming events",
+                            "sources": [
+                                {"url": "https://google.github.io/adk-docs/", "title": "ADK Docs"}
+                            ],
+                        },
+                    },
+                    {
+                        "type": "code_interpreter_call",
+                        "id": "ci_e2e_1",
+                        "status": "completed",
+                        "code": "x = 1\nprint(x + 1)",
+                        "outputs": [{"type": "logs", "logs": "2\n"}],
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "Here are the results.",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://google.github.io/adk-docs/",
+                                        "title": "ADK Docs",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
+            },
+        },
+    ]
+    adk_agent.model.__dict__["_openai_client"] = _CaptureResponsesClient(
+        _FakeAsyncStream(stream_events)
+    )
+
+    run_input = RunAgentInput(
+        thread_id=str(conv_id),
+        run_id=str(uuid.uuid4()),
+        state={},
+        messages=[UserMessage(id="m1", content="Search ADK docs")],
+        tools=[],
+        context=[],
+        forwarded_props={},
+    )
+    agui_events = [
+        ev
+        async for ev in runner_adapter.run_agui_stream(
+            agent_model=agent_model,
+            session_binding=binding,
+            run_input=run_input,
+            api_key="sk-test",
+        )
+    ]
+
+    # No spurious empty text message frames from empty Content(parts=[]) carriers
+    text_contents = [
+        e.delta for e in agui_events if e.type == EventType.TEXT_MESSAGE_CONTENT
+    ]
+    assert "".join(text_contents) == "Here are the results."
+
+    first_text_idx = next(
+        i for i, e in enumerate(agui_events) if e.type == EventType.TEXT_MESSAGE_CONTENT
+    )
+    first_result_idx = next(
+        i
+        for i, e in enumerate(agui_events)
+        if e.type == EventType.CUSTOM and e.name == "provider_native_tool_result"
+    )
+    progress_indices = [
+        (i, e.value)
+        for i, e in enumerate(agui_events)
+        if e.type == EventType.CUSTOM and e.name == "provider_native_tool_progress"
+    ]
+    assert progress_indices, "Expected real-time provider_native_tool_progress events through Runner!"
+
+    ws_progress = [(i, v) for i, v in progress_indices if v.get("tool_type") == "web_search"]
+    assert [v.get("phase") for _, v in ws_progress] == [
+        "added",
+        "in_progress",
+        "searching",
+        "completed",
+        "done",
+    ]
+    assert all(i < first_text_idx for i, _ in ws_progress)
+    assert all(i < first_result_idx for i, _ in ws_progress)
+    assert ws_progress[-1][1].get("query") == "ADK streaming events"
+    assert ws_progress[-1][1].get("sources")[0]["url"] == "https://google.github.io/adk-docs/"
+
+    partial_img_evts = [
+        v for _, v in progress_indices if v.get("tool_type") == "image_generation"
+    ]
+    assert any(
+        v.get("phase") == "partial_image" and v.get("partial_image_b64") == "AAAA"
+        for v in partial_img_evts
+    )
+
+    # Bridged ACTIVITY_SNAPSHOT(PROGRESS) events should track native tools without delta/annotation spam
+    native_progress_acts = [
+        e
+        for e in agui_events
+        if e.type == EventType.ACTIVITY_SNAPSHOT
+        and e.activity_type == "PROGRESS"
+        and e.content.get("phase") == "provider_native_tool"
+    ]
+    assert any(
+        a.content.get("toolType") == "web_search"
+        and a.content.get("toolPhase") == "searching"
+        and a.content.get("status") == "in_progress"
+        for a in native_progress_acts
+    )
+    assert any(
+        a.content.get("toolType") == "web_search"
+        and a.content.get("toolPhase") == "done"
+        and a.content.get("query") == "ADK streaming events"
+        and a.content.get("sourcesCount") == 1
+        for a in native_progress_acts
+    )
+    assert not any(a.content.get("toolType") == "annotation" for a in native_progress_acts)
+    code_delta_acts = [
+        a
+        for a in native_progress_acts
+        if a.content.get("toolType") == "code_interpreter"
+        and a.content.get("toolPhase") == "code_delta"
+    ]
+    assert len(code_delta_acts) == 0  # Already active from code_interpreter in_progress
+
+    # Verify AguiProtocolBridgePlugin.drain_waiting_heartbeats preserves active native tool phase
+    tracker = SubagentEventTracker(root_agent_name="agent")
+    bridge = AguiProtocolBridgePlugin(tracker=tracker)
+    bridge._active_llm_calls["__root__"] = {
+        "started_at": 0.0,
+        "last_heartbeat_at": 0.0,
+        "agent_name": "agent",
+        "model": "gpt-5",
+        "subagent_run_id": None,
+        "msg_id": bridge._progress_msg_id_for(None),
+    }
+    bridge.sync_provider_native_progress(
+        content={
+            "phase": "provider_native_tool",
+            "status": "in_progress",
+            "tool": "web_search",
+            "toolType": "web_search",
+            "toolPhase": "searching",
+            "callId": "ws_1",
+            "message": "Searching the web...",
+        }
+    )
+    # Force heartbeat due
+    bridge._active_llm_calls["__root__"]["last_heartbeat_at"] -= 10.0
+    hbs = bridge.drain_waiting_heartbeats(interval_seconds=1.0)
+    assert len(hbs) == 1
+    assert hbs[0].content["phase"] == "provider_native_tool"
+    assert hbs[0].content["toolType"] == "web_search"
+    assert hbs[0].content["callId"] == "ws_1"
+
+    bridge.sync_provider_native_progress(
+        content={
+            "phase": "provider_native_tool",
+            "status": "completed",
+            "tool": "web_search",
+            "toolType": "web_search",
+            "toolPhase": "completed",
+            "callId": "ws_1",
+            "message": "Web search completed",
+        }
+    )
+    bridge._active_llm_calls["__root__"]["last_heartbeat_at"] -= 10.0
+    hbs_after = bridge.drain_waiting_heartbeats(interval_seconds=1.0)
+    assert len(hbs_after) == 1
+    assert hbs_after[0].content["phase"] == "llm_generating"
+    assert "toolType" not in hbs_after[0].content
+
+
+@pytest.mark.asyncio
+async def test_runner_e2e_emits_openai_function_call_end_before_final_response(
+    app_client: tuple[Any, httpx.AsyncClient],
+) -> None:
+    """Verify unattached saas_streaming_fc phase=end carrier survives BaseLlmFlow."""
+    app, _client = app_client
+    app_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    agent_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+
+    agent_model = AgentModel(
+        id=agent_id,
+        app_id=app_id,
+        slug="fc-end-e2e-agent",
+        name="FC End E2E Agent",
+        template_type="llm_assistant",
+        system_instruction="Call ping tool.",
+        model_provider="openai_responses",
+        model_name="gpt-5",
+        temperature=0.0,
+        enabled_tools=[],
+        mcp_servers=[],
+        skills=[],
+        plugins=[],
+        memory_enabled=False,
+        config={"enable_agui_frontend_tools": False},
+    )
+    runner_adapter: ADKRunnerAdapter = app.state.runner_adapter
+    session_adapter: AppScopedSessionAdapter = app.state.session_adapter
+    binding = AdkSessionBindingModel(
+        app_id=app_id,
+        user_id=user_id,
+        conversation_id=conv_id,
+        adk_app_name="app_fc_end_e2e",
+        adk_user_id="user_fc_end_e2e",
+        adk_session_id=f"sess_{uuid.uuid4().hex[:8]}",
+    )
+    await session_adapter.adk_db_service.create_session(
+        app_name=binding.adk_app_name,
+        user_id=binding.adk_user_id,
+        session_id=binding.adk_session_id,
+    )
+    adk_agent = runner_adapter.build_adk_agent_tree(agent_model, api_key="sk-test")
+
+    stream_events = [
+        {"type": "response.created", "response": {"id": "resp_fc_1", "model": "gpt-5"}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_1", "name": "unknown_noop", "arguments": ""},
+        },
+        {
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "call_id": "call_1",
+            "delta": '{"a": 1}',
+        },
+        {
+            "type": "response.function_call_arguments.done",
+            "output_index": 0,
+            "call_id": "call_1",
+            "arguments": '{"a": 1}',
+        },
+        {
+            "type": "response.output_text.delta",
+            "output_index": 1,
+            "content_index": 0,
+            "delta": "Done.",
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_fc_1",
+                "model": "gpt-5",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    }
+                ],
+                "usage": {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+            },
+        },
+    ]
+    adk_agent.model.__dict__["_openai_client"] = _CaptureResponsesClient(
+        _FakeAsyncStream(stream_events)
+    )
+
+    run_input = RunAgentInput(
+        thread_id=str(conv_id),
+        run_id=str(uuid.uuid4()),
+        state={},
+        messages=[UserMessage(id="m1", content="Ping")],
+        tools=[],
+        context=[],
+        forwarded_props={},
+    )
+    agui_events = [
+        ev
+        async for ev in runner_adapter.run_agui_stream(
+            agent_model=agent_model,
+            session_binding=binding,
+            run_input=run_input,
+            api_key="sk-test",
+        )
+    ]
+    tc_end_idx = next(
+        i for i, e in enumerate(agui_events) if e.type == EventType.TOOL_CALL_END
+    )
+    first_text_idx = next(
+        i for i, e in enumerate(agui_events) if e.type == EventType.TEXT_MESSAGE_CONTENT
+    )
+    assert tc_end_idx < first_text_idx
+
+
+def test_gemini_partial_native_tool_tracker_deduplicates_and_bridges() -> None:
+    """Verify Gemini partial grounding_metadata, url_context_metadata, and code execution."""
+    from saas_agent.agent_runtime.runner.event_helpers import (
+        ProviderNativeStreamTracker,
+        build_provider_native_progress_activity_content,
+    )
+
+    tracker = ProviderNativeStreamTracker()
+    chunk1 = SimpleNamespace(
+        partial=True,
+        author="agent",
+        custom_metadata=None,
+        grounding_metadata=types.GroundingMetadata(web_search_queries=["gemini adk"]),
+        url_context_metadata=None,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    executable_code=types.ExecutableCode(
+                        language=types.Language.PYTHON,
+                        code="print(123)",
+                    )
+                )
+            ],
+        ),
+    )
+    evts1 = tracker.extract_partial_gemini_progress(chunk1)
+    assert [e.value["tool_type"] for e in evts1] == ["web_search", "code_interpreter"]
+    assert evts1[0].value["phase"] == "searching"
+    assert evts1[0].value["query"] == "gemini adk"
+    assert evts1[1].value["phase"] == "code_done"
+    assert evts1[1].value["code"] == "print(123)"
+
+    ws_act = build_provider_native_progress_activity_content(evts1[0].value, agent_name="agent")
+    assert ws_act is not None
+    assert ws_act["phase"] == "provider_native_tool"
+    assert ws_act["toolType"] == "web_search"
+    assert ws_act["query"] == "gemini adk"
+    assert "gemini adk" in ws_act["message"]
+
+    # Duplicate chunk should emit nothing new; new source + code result emit incremental progress
+    chunk2 = SimpleNamespace(
+        partial=True,
+        author="agent",
+        custom_metadata=None,
+        grounding_metadata=types.GroundingMetadata(
+            web_search_queries=["gemini adk"],
+            grounding_chunks=[
+                types.GroundingChunk(
+                    web=types.GroundingChunkWeb(uri="https://ai.google.dev/", title="Google AI")
+                )
+            ],
+        ),
+        url_context_metadata=SimpleNamespace(
+            url_metadata=[SimpleNamespace(retrieved_url="https://ai.google.dev/docs")]
+        ),
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    executable_code=types.ExecutableCode(
+                        language=types.Language.PYTHON,
+                        code="print(123)",
+                    )
+                ),
+                types.Part(
+                    code_execution_result=types.CodeExecutionResult(
+                        outcome=types.Outcome.OUTCOME_OK,
+                        output="123\n",
+                    )
+                ),
+            ],
+        ),
+    )
+    evts2 = tracker.extract_partial_gemini_progress(chunk2)
+    assert [e.value["tool_type"] for e in evts2] == [
+        "web_search",
+        "url_context",
+        "code_interpreter",
+    ]
+    assert evts2[0].value["phase"] == "completed"
+    assert evts2[0].value["sources"][0]["url"] == "https://ai.google.dev/"
+    assert evts2[1].value["urls"] == ["https://ai.google.dev/docs"]
+    assert evts2[2].value["phase"] == "completed"
+    assert evts2[2].value["output"] == "123\n"
+
+    # Re-emitting chunk2 should yield zero duplicate events
+    assert tracker.extract_partial_gemini_progress(chunk2) == []
+
+    # After non-partial model event, next turn resets dedup and advances call_id index
+    tracker.on_non_partial_event(SimpleNamespace(author="agent", partial=False))
+    evts3 = tracker.extract_partial_gemini_progress(chunk1)
+    assert evts3[0].value["call_id"] == "gemini_web_search_1"
+    assert evts3[1].value["call_id"] == "gemini_code_exec_1_0"

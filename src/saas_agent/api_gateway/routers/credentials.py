@@ -32,7 +32,7 @@ from saas_agent.api_gateway.auth import (
     require_app_client,
 )
 from saas_agent.domain.crypto import CredentialVault
-from saas_agent.domain.exceptions import DomainError, PermissionDeniedError
+from saas_agent.domain.exceptions import DomainError, PermissionDeniedError, ResourceNotFoundError
 from saas_agent.domain.models import AdkToolCredentialModel, AppCredentialModel, utcnow
 from saas_agent.domain.repositories import AuditLogRepository
 
@@ -42,7 +42,11 @@ _USER_CREDENTIAL_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
 
 
 class UpsertCredentialRequest(BaseModel):
+    id: Optional[uuid.UUID] = None
     provider: str = Field(..., min_length=2, max_length=64)
+    name: Optional[str] = Field(default=None, max_length=80)
+    priority: int = Field(default=100, ge=1)
+    model_map: dict[str, str] = Field(default_factory=dict)
     api_key: Optional[str] = Field(default=None, min_length=4)
     api_base: Optional[str] = None
     allowed_models: list[str] = Field(default_factory=list)
@@ -50,6 +54,7 @@ class UpsertCredentialRequest(BaseModel):
 
 
 class ProbeCredentialRequest(BaseModel):
+    credential_id: Optional[uuid.UUID] = None
     provider: str = Field(..., min_length=2, max_length=64)
     api_key: Optional[str] = None
     api_base: Optional[str] = None
@@ -72,12 +77,41 @@ class CredentialResponse(BaseModel):
     id: uuid.UUID
     app_id: uuid.UUID
     provider: str
+    name: Optional[str] = None
+    priority: int = 100
+    model_map: dict[str, str] = Field(default_factory=dict)
     masked_api_key: str
     api_base: Optional[str]
     allowed_models: list[str]
     is_active: bool
+    health: Optional[dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
+
+
+def _clean_model_map(raw: Optional[dict[str, Any]]) -> dict[str, str]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise DomainError("model_map must be a JSON object")
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise DomainError("model_map keys and values must be strings")
+        ck = k.strip()
+        cv = v.strip()
+        if ck and cv:
+            cleaned[ck] = cv
+    return cleaned
+
+
+def _get_llm_health_tracker(request: Request):
+    tracker = getattr(request.app.state, "llm_gateway_health", None)
+    if tracker is None:
+        from saas_agent.agent_runtime.llm_gateway_health import get_llm_health_tracker
+
+        tracker = get_llm_health_tracker(request.app.state.settings)
+    return tracker
 
 
 def _clean_allowed_models(raw: list[str]) -> list[str]:
@@ -265,14 +299,36 @@ async def upsert_app_credential(
         raise DomainError("provider must be at least 2 characters")
     clean_base = await _normalize_and_validate_api_base(payload.api_base, request)
     clean_models = _clean_allowed_models(payload.allowed_models)
+    clean_name = payload.name.strip() if payload.name and payload.name.strip() else None
+    clean_map = _clean_model_map(payload.model_map)
 
     async with db_manager.session(app_id=principal.app_id) as db_session:
-        existing = await db_session.scalar(
-            select(AppCredentialModel).where(
-                AppCredentialModel.app_id == principal.app_id,
-                AppCredentialModel.provider == provider_clean,
+        if payload.id is not None:
+            existing = await db_session.scalar(
+                select(AppCredentialModel).where(
+                    AppCredentialModel.id == payload.id,
+                    AppCredentialModel.app_id == principal.app_id,
+                )
             )
-        )
+            if existing is None:
+                raise ResourceNotFoundError("AppCredential", str(payload.id))
+        else:
+            existing = await db_session.scalar(
+                select(AppCredentialModel).where(
+                    AppCredentialModel.app_id == principal.app_id,
+                    AppCredentialModel.provider == provider_clean,
+                    (
+                        AppCredentialModel.api_base == clean_base
+                        if clean_base is not None
+                        else AppCredentialModel.api_base.is_(None)
+                    ),
+                    (
+                        AppCredentialModel.name == clean_name
+                        if clean_name is not None
+                        else AppCredentialModel.name.is_(None)
+                    ),
+                )
+            )
         if existing is not None:
             if payload.api_key is not None and payload.api_key.strip():
                 plain_key = payload.api_key.strip()
@@ -281,6 +337,10 @@ async def upsert_app_credential(
             else:
                 plain_key = vault.decrypt_secret(existing.encrypted_api_key)
                 masked = vault.mask_secret(plain_key)
+            existing.provider = provider_clean
+            existing.name = clean_name
+            existing.priority = int(payload.priority)
+            existing.model_map = clean_map
             existing.api_base = clean_base
             existing.allowed_models = clean_models
             existing.is_active = bool(payload.is_active)
@@ -298,6 +358,9 @@ async def upsert_app_credential(
             record = AppCredentialModel(
                 app_id=principal.app_id,
                 provider=provider_clean,
+                name=clean_name,
+                priority=int(payload.priority),
+                model_map=clean_map,
                 encrypted_api_key=encrypted,
                 api_base=clean_base,
                 allowed_models=clean_models,
@@ -311,26 +374,36 @@ async def upsert_app_credential(
             actor_user_id=principal.user_id,
             action="credential.upsert",
             resource_type="app_credential",
-            resource_id=provider_clean,
+            resource_id=str(record.id),
             details={
                 "provider": provider_clean,
+                "name": clean_name,
+                "priority": int(record.priority),
                 "has_api_base": bool(clean_base),
                 "is_active": record.is_active,
             },
             ip_address=request.client.host if request.client else None,
         )
 
-        return CredentialResponse(
-            id=record.id,
-            app_id=record.app_id,
-            provider=record.provider,
-            masked_api_key=masked,
-            api_base=record.api_base,
-            allowed_models=record.allowed_models,
-            is_active=record.is_active,
-            created_at=record.created_at,
-            updated_at=record.updated_at,
-        )
+    tracker = _get_llm_health_tracker(request)
+    channel_id = f"app_cred:{record.id}"
+    await tracker.reset_health(channel_id=channel_id)
+    health_map = await tracker.get_channels_health([channel_id])
+    return CredentialResponse(
+        id=record.id,
+        app_id=record.app_id,
+        provider=record.provider,
+        name=record.name,
+        priority=int(record.priority or 100),
+        model_map=dict(record.model_map or {}),
+        masked_api_key=masked,
+        api_base=record.api_base,
+        allowed_models=record.allowed_models,
+        is_active=record.is_active,
+        health=health_map.get(channel_id),
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+    )
 
 
 @router.post("/probe", response_model=ProbeCredentialResponse)
@@ -348,12 +421,23 @@ async def probe_app_credential_gateway(
 
     if not raw_key or raw_base is None:
         async with db_manager.session(app_id=principal.app_id) as db_session:
-            existing = await db_session.scalar(
-                select(AppCredentialModel).where(
-                    AppCredentialModel.app_id == principal.app_id,
-                    AppCredentialModel.provider == provider_clean,
+            if payload.credential_id is not None:
+                existing = await db_session.scalar(
+                    select(AppCredentialModel).where(
+                        AppCredentialModel.id == payload.credential_id,
+                        AppCredentialModel.app_id == principal.app_id,
+                    )
                 )
-            )
+            else:
+                existing = await db_session.scalar(
+                    select(AppCredentialModel)
+                    .where(
+                        AppCredentialModel.app_id == principal.app_id,
+                        AppCredentialModel.provider == provider_clean,
+                    )
+                    .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
+                    .limit(1)
+                )
             if existing is not None:
                 if not raw_key:
                     raw_key = vault.decrypt_secret(existing.encrypted_api_key)
@@ -432,54 +516,131 @@ async def list_app_credentials(
     async with db_manager.session(app_id=principal.app_id) as db_session:
         rows = (
             await db_session.scalars(
-                select(AppCredentialModel).where(
-                    AppCredentialModel.app_id == principal.app_id
+                select(AppCredentialModel)
+                .where(AppCredentialModel.app_id == principal.app_id)
+                .order_by(
+                    AppCredentialModel.provider.asc(),
+                    AppCredentialModel.priority.asc(),
+                    AppCredentialModel.created_at.asc(),
                 )
             )
         ).all()
-        out: list[CredentialResponse] = []
-        for r in rows:
-            plain = vault.decrypt_secret(r.encrypted_api_key)
-            out.append(
-                CredentialResponse(
-                    id=r.id,
-                    app_id=r.app_id,
-                    provider=r.provider,
-                    masked_api_key=vault.mask_secret(plain),
-                    api_base=r.api_base,
-                    allowed_models=r.allowed_models,
-                    is_active=r.is_active,
-                    created_at=r.created_at,
-                    updated_at=r.updated_at,
-                )
+    tracker = _get_llm_health_tracker(request)
+    health_map = await tracker.get_channels_health([f"app_cred:{r.id}" for r in rows])
+    out: list[CredentialResponse] = []
+    for r in rows:
+        plain = vault.decrypt_secret(r.encrypted_api_key)
+        out.append(
+            CredentialResponse(
+                id=r.id,
+                app_id=r.app_id,
+                provider=r.provider,
+                name=r.name,
+                priority=int(r.priority or 100),
+                model_map=dict(r.model_map or {}),
+                masked_api_key=vault.mask_secret(plain),
+                api_base=r.api_base,
+                allowed_models=r.allowed_models,
+                is_active=r.is_active,
+                health=health_map.get(f"app_cred:{r.id}"),
+                created_at=r.created_at,
+                updated_at=r.updated_at,
             )
-        return out
+        )
+    return out
 
 
-@router.delete("/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/{credential_id}/reset-health")
+async def reset_app_credential_health(
+    credential_id: uuid.UUID,
+    request: Request,
+    principal: PrincipalContext = Depends(require_app_client),
+) -> dict[str, Any]:
+    """Reset Redis cooldown state for an App-owned BYOK credential."""
+    db_manager = request.app.state.db_manager
+    async with db_manager.session(app_id=principal.app_id) as db_session:
+        row = await db_session.scalar(
+            select(AppCredentialModel).where(
+                AppCredentialModel.id == credential_id,
+                AppCredentialModel.app_id == principal.app_id,
+            )
+        )
+        if row is None:
+            raise ResourceNotFoundError("AppCredential", str(credential_id))
+    tracker = _get_llm_health_tracker(request)
+    channel_id = f"app_cred:{credential_id}"
+    cleared = await tracker.reset_health(channel_id=channel_id)
+    health_map = await tracker.get_channels_health([channel_id])
+    return {
+        "credential_id": str(credential_id),
+        "cleared_count": cleared,
+        "health": health_map.get(channel_id),
+    }
+
+
+@router.delete("/{provider_or_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_app_credential(
-    provider: str,
+    provider_or_id: str,
     request: Request,
     principal: PrincipalContext = Depends(require_app_client),
 ) -> None:
     db_manager = request.app.state.db_manager
-    provider_clean = normalize_provider_name(provider)
+    cred_uuid: Optional[uuid.UUID] = None
+    try:
+        cred_uuid = uuid.UUID(provider_or_id)
+    except ValueError:
+        cred_uuid = None
+
+    deleted_channel_ids: list[str] = []
     async with db_manager.session(app_id=principal.app_id) as db_session:
-        await db_session.execute(
-            delete(AppCredentialModel).where(
-                AppCredentialModel.app_id == principal.app_id,
-                AppCredentialModel.provider == provider_clean,
+        if cred_uuid is not None:
+            existing = await db_session.scalar(
+                select(AppCredentialModel).where(
+                    AppCredentialModel.id == cred_uuid,
+                    AppCredentialModel.app_id == principal.app_id,
+                )
             )
-        )
-        await AuditLogRepository(db_session).record_event(
-            app_id=principal.app_id,
-            actor_user_id=principal.user_id,
-            action="credential.delete",
-            resource_type="app_credential",
-            resource_id=provider_clean,
-            details={"provider": provider_clean},
-            ip_address=request.client.host if request.client else None,
-        )
+            if existing is not None:
+                deleted_channel_ids.append(f"app_cred:{existing.id}")
+                await db_session.delete(existing)
+            await AuditLogRepository(db_session).record_event(
+                app_id=principal.app_id,
+                actor_user_id=principal.user_id,
+                action="credential.delete",
+                resource_type="app_credential",
+                resource_id=str(cred_uuid),
+                details={"credential_id": str(cred_uuid)},
+                ip_address=request.client.host if request.client else None,
+            )
+        else:
+            provider_clean = normalize_provider_name(provider_or_id)
+            rows = (
+                await db_session.scalars(
+                    select(AppCredentialModel).where(
+                        AppCredentialModel.app_id == principal.app_id,
+                        AppCredentialModel.provider == provider_clean,
+                    )
+                )
+            ).all()
+            deleted_channel_ids.extend(f"app_cred:{r.id}" for r in rows)
+            await db_session.execute(
+                delete(AppCredentialModel).where(
+                    AppCredentialModel.app_id == principal.app_id,
+                    AppCredentialModel.provider == provider_clean,
+                )
+            )
+            await AuditLogRepository(db_session).record_event(
+                app_id=principal.app_id,
+                actor_user_id=principal.user_id,
+                action="credential.delete",
+                resource_type="app_credential",
+                resource_id=provider_clean,
+                details={"provider": provider_clean},
+                ip_address=request.client.host if request.client else None,
+            )
+    if deleted_channel_ids:
+        tracker = _get_llm_health_tracker(request)
+        await tracker.reset_health(channel_ids=deleted_channel_ids)
 
 
 # ---------------------------------------------------------------------------

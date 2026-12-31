@@ -324,18 +324,31 @@ class MediaGenerationService:
         async with self._db.session(app_id=app_id) as db_sess:
             creds = (
                 await db_sess.scalars(
-                    select(AppCredentialModel).where(
+                    select(AppCredentialModel)
+                    .where(
                         AppCredentialModel.app_id == app_id,
                         AppCredentialModel.provider.in_(unique_providers),
                         AppCredentialModel.is_active.is_(True),
                     )
+                    .order_by(AppCredentialModel.priority.asc(), AppCredentialModel.updated_at.desc())
                 )
             ).all()
-        by_prov = {c.provider.strip().lower(): c for c in creds}
+        clean_binding_base = (binding_api_base or "").strip().rstrip("/")
+        by_prov: dict[str, list[AppCredentialModel]] = {}
+        for c in creds:
+            by_prov.setdefault(c.provider.strip().lower(), []).append(c)
         for prov in unique_providers:
-            cred_row = by_prov.get(prov)
-            if cred_row is None:
+            prov_creds = by_prov.get(prov)
+            if not prov_creds:
                 continue
+            cred_row = next(
+                (
+                    c
+                    for c in prov_creds
+                    if clean_binding_base and (c.api_base or "").strip().rstrip("/") == clean_binding_base
+                ),
+                prov_creds[0],
+            )
             allowed = [str(m).strip() for m in (cred_row.allowed_models or []) if str(m).strip()]
             if allowed and model_key and model_key.strip() not in allowed:
                 raise PermissionDeniedError(

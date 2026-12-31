@@ -12,6 +12,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -119,5 +121,212 @@ class AguiEventReducerAndProtocolTest {
         ) as WsServerMessage.LiveError
         assertEquals("QUOTA_EXCEEDED", liveError.code)
         assertNull(liveError.runId)
+    }
+
+    @Test
+    fun reducerAppliesAdkToolDisplayNames() {
+        val reducer = AguiEventReducer()
+        reducer.apply(1L, AguiEvent.ToolCallStart(toolCallId = "tc_1", toolCallName = "fetch_orders"))
+        val s1 = reducer.apply(
+            2L,
+            AguiEvent.Custom(
+                name = "adk_tool_display_names",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put(
+                        "tool_display_names",
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("fetch_orders", kotlinx.serialization.json.JsonPrimitive("Fetch Orders"))
+                            put("list_items", kotlinx.serialization.json.JsonPrimitive("List Items"))
+                        },
+                    )
+                },
+            ),
+        )
+        assertEquals("Fetch Orders", s1.toolDisplayNames["fetch_orders"])
+        assertEquals("Fetch Orders", s1.toolCalls[0].displayName)
+
+        val s2 = reducer.apply(3L, AguiEvent.ToolCallStart(toolCallId = "tc_2", toolCallName = "list_items"))
+        assertEquals("List Items", s2.toolCalls[1].displayName)
+    }
+
+    @Test
+    fun reducerAppliesProviderNativeToolProgressAndResult() {
+        val reducer = AguiEventReducer()
+        val s1 = reducer.apply(
+            1L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_progress",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("web_search"))
+                    put("phase", kotlinx.serialization.json.JsonPrimitive("searching"))
+                    put("item_id", kotlinx.serialization.json.JsonPrimitive("ws_1"))
+                    put("output_index", kotlinx.serialization.json.JsonPrimitive(0))
+                },
+            ),
+        )
+        assertEquals(1, s1.providerNativeTools.size)
+        assertEquals("ws_1", s1.providerNativeTools[0].callId)
+        assertEquals("in_progress", s1.providerNativeTools[0].status)
+        assertFalse(s1.providerNativeTools[0].isFinished)
+
+        val sAnn = reducer.apply(
+            2L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_progress",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("annotation"))
+                    put("phase", kotlinx.serialization.json.JsonPrimitive("added"))
+                },
+            ),
+        )
+        assertEquals(1, sAnn.providerNativeTools.size)
+
+        reducer.apply(
+            3L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_progress",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("code_interpreter"))
+                    put("phase", kotlinx.serialization.json.JsonPrimitive("code_delta"))
+                    put("item_id", kotlinx.serialization.json.JsonPrimitive("ci_1"))
+                    put("delta", kotlinx.serialization.json.JsonPrimitive("print("))
+                },
+            ),
+        )
+        val sCode = reducer.apply(
+            4L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_progress",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("code_interpreter"))
+                    put("phase", kotlinx.serialization.json.JsonPrimitive("code_delta"))
+                    put("item_id", kotlinx.serialization.json.JsonPrimitive("ci_1"))
+                    put("delta", kotlinx.serialization.json.JsonPrimitive("42)"))
+                },
+            ),
+        )
+        assertEquals("print(42)", sCode.providerNativeTools.first { it.callId == "ci_1" }.code)
+
+        val sDone = reducer.apply(
+            5L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_progress",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("web_search"))
+                    put("phase", kotlinx.serialization.json.JsonPrimitive("done"))
+                    put(
+                        "item",
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("id", kotlinx.serialization.json.JsonPrimitive("ws_1"))
+                            put("status", kotlinx.serialization.json.JsonPrimitive("completed"))
+                            put(
+                                "action",
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put("query", kotlinx.serialization.json.JsonPrimitive("adk python"))
+                                    put(
+                                        "sources",
+                                        kotlinx.serialization.json.buildJsonArray {
+                                            add(
+                                                kotlinx.serialization.json.buildJsonObject {
+                                                    put("url", kotlinx.serialization.json.JsonPrimitive("https://example.com"))
+                                                    put("title", kotlinx.serialization.json.JsonPrimitive("Ex"))
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            ),
+        )
+        val ws = sDone.providerNativeTools.first { it.callId == "ws_1" }
+        assertEquals("adk python", ws.query)
+        assertEquals(1, ws.sources.size)
+        assertTrue(ws.isFinished)
+
+        val sRes = reducer.apply(
+            6L,
+            AguiEvent.Custom(
+                name = "provider_native_tool_result",
+                value = kotlinx.serialization.json.buildJsonObject {
+                    put("tool_type", kotlinx.serialization.json.JsonPrimitive("web_search"))
+                    put("call_id", kotlinx.serialization.json.JsonPrimitive("ws_1"))
+                    put("status", kotlinx.serialization.json.JsonPrimitive("completed"))
+                    put(
+                        "action",
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("query", kotlinx.serialization.json.JsonPrimitive("adk python"))
+                            put(
+                                "sources",
+                                kotlinx.serialization.json.buildJsonArray {
+                                    add(
+                                        kotlinx.serialization.json.buildJsonObject {
+                                            put("url", kotlinx.serialization.json.JsonPrimitive("https://example.com"))
+                                            put("title", kotlinx.serialization.json.JsonPrimitive("Ex"))
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            ),
+        )
+        assertEquals(1, sRes.providerNativeTools.first { it.callId == "ws_1" }.sources.size)
+        assertNotNull(sRes.providerNativeTools.first { it.callId == "ws_1" }.result)
+
+        val hydrated = AguiEventReducer(sRes)
+        assertEquals(2, hydrated.snapshot().providerNativeTools.size)
+    }
+
+    @Test
+    fun reducerReplaysBackendGoldenNativeToolsTape() {
+        var dir: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".").absoluteFile
+        var tapeFile: java.io.File? = null
+        while (dir != null) {
+            val cand = java.io.File(dir, "tests/fixtures/agui_golden_streams/openai_responses_native_tools.jsonl")
+            if (cand.exists()) {
+                tapeFile = cand
+                break
+            }
+            dir = dir.parentFile
+        }
+        assertNotNull("Golden event tape fixture not found", tapeFile)
+
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val reducer = AguiEventReducer()
+        tapeFile!!.readLines(Charsets.UTF_8).filter { it.isNotBlank() }.forEach { line ->
+            val obj = json.parseToJsonElement(line).jsonObject
+            val seq = obj["seq"]!!.jsonPrimitive.content.toLong()
+            val evJson = obj["event"]!!.toString()
+            val ev = AguiEventParser.parse(evJson)
+            assertTrue("Unexpected Unknown event for $evJson", ev !is AguiEvent.Unknown)
+            reducer.apply(seq, ev)
+        }
+
+        val state = reducer.snapshot()
+        assertEquals(RunPhase.COMPLETED, state.phase)
+        assertEquals(1, state.messages.size)
+        assertEquals("Here are the results.", state.messages[0].text)
+        assertTrue(state.messages[0].isComplete)
+
+        assertEquals(2, state.providerNativeTools.size)
+        val ws = state.providerNativeTools.first { it.callId == "ws_e2e_1" }
+        assertEquals("web_search", ws.toolType)
+        assertEquals("ADK streaming events", ws.query)
+        assertEquals(1, ws.sources.size)
+        assertNotNull(ws.result)
+        assertTrue(ws.isFinished)
+
+        val ci = state.providerNativeTools.first { it.callId == "ci_e2e_1" }
+        assertEquals("code_interpreter", ci.toolType)
+        assertEquals("x = 1\nprint(x + 1)", ci.code)
+        assertNotNull(ci.result)
+        assertTrue(ci.isFinished)
+
+        assertTrue(state.progressActivities.isNotEmpty())
+        assertEquals("Fetch Orders", state.toolDisplayNames["fetch_orders"])
     }
 }

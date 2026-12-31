@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 import contextlib
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 import contextvars
 import functools
 from functools import cached_property, lru_cache
@@ -30,6 +30,7 @@ from typing import Any, ClassVar, Optional, Sequence
 import uuid
 import warnings
 import wave
+import weakref
 
 import httpx
 from pydantic import PrivateAttr
@@ -434,17 +435,30 @@ def normalize_api_base(api_base: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
+def _has_enabled_fallback(fallbacks: Any) -> bool:
+    for entry in fallbacks or ():
+        if (
+            isinstance(entry, dict)
+            and entry.get("enabled", True)
+            and str(entry.get("api_key") or "").strip()
+        ):
+            return True
+    return False
+
+
 def platform_has_provider_key(provider: str, settings: Settings) -> bool:
-    """Return True if server `.env` settings hold a platform key for `provider`."""
+    """Return True if platform DB/runtime settings hold a key (or enabled fallback) for `provider`."""
     p = normalize_provider_name(provider)
     if p in ("gemini", "gemma"):
-        return bool(settings.google_api_key)
+        return bool(settings.google_api_key or _has_enabled_fallback(settings.google_api_fallbacks))
     if p in ("openai", "openai_native", "openai_responses", "azure_openai_responses", "openai_realtime"):
-        return bool(settings.openai_api_key)
+        return bool(settings.openai_api_key or _has_enabled_fallback(settings.openai_api_fallbacks))
     if p == "qwen_realtime":
         return bool(settings.dashscope_api_key)
     if p in ("anthropic", "anthropic_native"):
-        return bool(settings.anthropic_api_key)
+        return bool(
+            settings.anthropic_api_key or _has_enabled_fallback(settings.anthropic_api_fallbacks)
+        )
     if p == "deepseek":
         return bool(
             settings.deepseek_api_key
@@ -453,10 +467,14 @@ def platform_has_provider_key(provider: str, settings: Settings) -> bool:
                 and settings.openai_api_base
                 and "deepseek" in settings.openai_api_base.lower()
             )
+            or _has_enabled_fallback(settings.deepseek_api_fallbacks)
         )
     if p == "gemma3_ollama":
         return True
-    return bool(settings.openai_api_key and settings.openai_api_base)
+    return bool(
+        (settings.openai_api_key and settings.openai_api_base)
+        or _has_enabled_fallback(settings.openai_api_fallbacks)
+    )
 
 
 def _first_allowed_model(cred: Any) -> Optional[str]:
@@ -3332,6 +3350,426 @@ def _resolve_live_egress(
     return egress
 
 
+def _resolve_platform_llm_family(provider: str) -> Optional[str]:
+    p = normalize_provider_name(provider)
+    if p in ("mock", "gemma3_ollama", "adk_registry", "registry", "qwen_realtime"):
+        return None
+    if p in ("gemini", "gemma"):
+        return "gemini"
+    if p in ("anthropic", "anthropic_native", "claude"):
+        return "anthropic"
+    if p == "deepseek":
+        return "deepseek"
+    return "openai"
+
+
+def _build_platform_llm_endpoints(
+    *,
+    model_provider: str,
+    model_name: str,
+    cfg: Settings,
+) -> list[Any]:
+    from saas_agent.agent_runtime.llm_gateway_health import LlmGatewayEndpoint
+
+    family = _resolve_platform_llm_family(model_provider)
+    if family is None:
+        return []
+
+    norm_provider = normalize_provider_name(model_provider)
+    if family == "gemini":
+        primary_key = (cfg.google_api_key or "").strip() or None
+        primary_base = normalize_api_base(cfg.google_api_base)
+        raw_fallbacks = cfg.google_api_fallbacks or []
+    elif family == "anthropic":
+        primary_key = (cfg.anthropic_api_key or "").strip() or None
+        primary_base = normalize_api_base(cfg.anthropic_api_base)
+        raw_fallbacks = cfg.anthropic_api_fallbacks or []
+    elif family == "deepseek":
+        ds_key = (cfg.deepseek_api_key or "").strip() or None
+        ds_base = normalize_api_base(cfg.deepseek_api_base)
+        if not ds_key and cfg.openai_api_key and cfg.openai_api_base and "deepseek" in cfg.openai_api_base.lower():
+            ds_key = (cfg.openai_api_key or "").strip() or None
+            ds_base = ds_base or normalize_api_base(cfg.openai_api_base)
+        primary_key = ds_key
+        primary_base = ds_base
+        raw_fallbacks = cfg.deepseek_api_fallbacks or []
+    else:
+        primary_key = (cfg.openai_api_key or "").strip() or None
+        primary_base = normalize_api_base(cfg.openai_api_base)
+        raw_fallbacks = cfg.openai_api_fallbacks or []
+
+    enabled_fallbacks: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, entry in enumerate(raw_fallbacks):
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        fb_key = str(entry.get("api_key") or "").strip()
+        fb_id = str(entry.get("id") or "").strip()
+        if not fb_key or not fb_id:
+            continue
+        enabled_fallbacks.append((int(entry.get("priority") or 200), idx, entry))
+    enabled_fallbacks.sort(key=lambda item: (item[0], item[1]))
+
+    endpoints: list[LlmGatewayEndpoint] = []
+    seen_sigs: set[tuple[str, str, str, str]] = set()
+
+    if primary_key or not enabled_fallbacks:
+        primary_sig = (norm_provider, primary_base or "", primary_key or "", model_name)
+        seen_sigs.add(primary_sig)
+        endpoints.append(
+            LlmGatewayEndpoint(
+                channel_id=f"platform_primary:{family}",
+                channel_name=f"平台主 {family} 网关",
+                source="platform_primary",
+                provider=norm_provider,
+                api_key=primary_key,
+                api_base=primary_base,
+                upstream_model_name=model_name,
+                priority=100,
+                used_byok=False,
+            )
+        )
+
+    for priority, _, entry in enabled_fallbacks:
+        fb_id = str(entry["id"]).strip()
+        fb_key = str(entry["api_key"]).strip()
+        fb_base = normalize_api_base(entry.get("api_base"))
+        raw_fb_prov = str(entry.get("gateway_provider") or "").strip()
+        eff_provider = normalize_provider_name(raw_fb_prov) if raw_fb_prov else norm_provider
+        model_map = entry.get("model_map") if isinstance(entry.get("model_map"), dict) else {}
+        mapped_model = str(model_map.get(model_name) or model_map.get("*") or model_name).strip()
+        sig = (eff_provider, fb_base or "", fb_key, mapped_model)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        endpoints.append(
+            LlmGatewayEndpoint(
+                channel_id=f"platform_fallback:{family}:{fb_id}",
+                channel_name=str(entry.get("name") or fb_id),
+                source="platform_fallback",
+                provider=eff_provider,
+                api_key=fb_key,
+                api_base=fb_base,
+                upstream_model_name=mapped_model,
+                priority=priority,
+                fallback_id=fb_id,
+                used_byok=False,
+            )
+        )
+
+    return endpoints
+
+
+def _extract_resumption_handle(llm_request: LlmRequest) -> Optional[str]:
+    live_cfg = getattr(llm_request, "live_connect_config", None)
+    if live_cfg is None:
+        return None
+    resumption = getattr(live_cfg, "session_resumption", None)
+    if resumption is None:
+        return None
+    handle = getattr(resumption, "handle", None)
+    if isinstance(handle, str) and handle.strip():
+        return handle.strip()
+    return None
+
+
+def _extract_previous_response_id(llm_request: LlmRequest) -> Optional[str]:
+    raw_prev = getattr(llm_request, "previous_interaction_id", None)
+    if isinstance(raw_prev, str) and raw_prev.strip():
+        return raw_prev.strip()
+    cfg = getattr(llm_request, "config", None)
+    if cfg is None:
+        return None
+    extra = getattr(cfg, "model_extra", None)
+    if isinstance(extra, Mapping):
+        raw = extra.get("previous_response_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    labels = getattr(cfg, "labels", None)
+    if isinstance(labels, Mapping):
+        raw = labels.get("previous_response_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _extract_response_id_from_llm_response(llm_response: LlmResponse) -> Optional[str]:
+    interaction_id = getattr(llm_response, "interaction_id", None)
+    if isinstance(interaction_id, str) and interaction_id.strip():
+        return interaction_id.strip()
+    meta = getattr(llm_response, "custom_metadata", None)
+    if isinstance(meta, Mapping):
+        for key in ("response_id", "openai_response_id"):
+            raw = meta.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        openai_resp = meta.get("openai_response")
+        if isinstance(openai_resp, Mapping):
+            raw = openai_resp.get("id")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def _snapshot_llm_request(llm_request: LlmRequest) -> dict[str, Any]:
+    contents = getattr(llm_request, "contents", None)
+    cfg = getattr(llm_request, "config", None)
+    tools_dict = getattr(llm_request, "tools_dict", None)
+    return {
+        "model": llm_request.model,
+        "contents": list(contents) if contents is not None else None,
+        "config": cfg.model_copy(deep=True) if hasattr(cfg, "model_copy") else cfg,
+        "tools_dict": dict(tools_dict) if isinstance(tools_dict, Mapping) else tools_dict,
+    }
+
+
+def _restore_llm_request(llm_request: LlmRequest, snapshot: dict[str, Any]) -> None:
+    llm_request.model = snapshot["model"]
+    if snapshot["contents"] is not None:
+        llm_request.contents = list(snapshot["contents"])
+    if snapshot["config"] is not None:
+        llm_request.config = (
+            snapshot["config"].model_copy(deep=True)
+            if hasattr(snapshot["config"], "model_copy")
+            else snapshot["config"]
+        )
+    if snapshot["tools_dict"] is not None:
+        llm_request.tools_dict = dict(snapshot["tools_dict"])
+
+
+class ResilientGatewayLlm(BaseLlm):
+    """ADK `BaseLlm` wrapper providing multi-gateway failover, model_map, cooldown, and sticky session routing."""
+
+    model: str
+    _endpoints: list[Any] = PrivateAttr(default_factory=list)
+    _delegates: list[BaseLlm] = PrivateAttr(default_factory=list)
+    _health_tracker: Any = PrivateAttr(default=None)
+    _live_owner: list[tuple[weakref.ref[LlmRequest], int]] = PrivateAttr(default_factory=list)
+    _response_owners: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    def _remember_live_owner(self, llm_request: LlmRequest, index: int) -> None:
+        self._live_owner = [
+            (req_ref, owner)
+            for req_ref, owner in self._live_owner
+            if req_ref() is not None and req_ref() is not llm_request
+        ]
+        self._live_owner.append((weakref.ref(llm_request), index))
+
+    def _recall_live_owner(self, llm_request: LlmRequest) -> Optional[int]:
+        for req_ref, owner in self._live_owner:
+            if req_ref() is llm_request:
+                return owner
+        return None
+
+    def _remember_response_owner(self, response_id: str, index: int) -> None:
+        if len(self._response_owners) >= 512:
+            oldest_key = next(iter(self._response_owners))
+            self._response_owners.pop(oldest_key, None)
+        self._response_owners[response_id] = index
+
+    async def generate_content_async(
+        self,
+        llm_request: LlmRequest,
+        stream: bool = False,
+    ) -> AsyncGenerator[LlmResponse, None]:
+        from saas_agent.agent_runtime.llm_gateway_health import classify_llm_gateway_error
+
+        prev_resp_id = _extract_previous_response_id(llm_request)
+        pinned_idx = self._response_owners.get(prev_resp_id) if prev_resp_id else None
+        if pinned_idx is not None and 0 <= pinned_idx < len(self._endpoints):
+            candidates: list[tuple[int, Any]] = [(pinned_idx, self._endpoints[pinned_idx])]
+        else:
+            candidates = await self._health_tracker.order_endpoints_by_health(self._endpoints)
+
+        last_pos = len(candidates) - 1
+        for pos, (orig_idx, endpoint) in enumerate(candidates):
+            delegate = self._delegates[orig_idx]
+            snapshot = _snapshot_llm_request(llm_request) if pos < last_pos else None
+            llm_request.model = delegate.model
+            response_yielded = False
+            agen = delegate.generate_content_async(llm_request, stream)
+            try:
+                async for llm_response in agen:
+                    response_yielded = True
+                    resp_id = _extract_response_id_from_llm_response(llm_response)
+                    if resp_id:
+                        self._remember_response_owner(resp_id, orig_idx)
+                    yield llm_response
+                await self._health_tracker.record_success(endpoint.channel_id)
+                return
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except Exception as exc:
+                can_failover, should_cooldown = classify_llm_gateway_error(exc)
+                if should_cooldown:
+                    await self._health_tracker.record_failure(endpoint.channel_id, str(exc))
+                if response_yielded or not can_failover or pos == last_pos:
+                    if not response_yielded:
+                        annotate_transient_openai_status_code(exc)
+                    raise
+                logger.warning(
+                    "LLM gateway '%s' (%s/%s) failed (cooldown=%s); failing over to next gateway: %s",
+                    endpoint.channel_id,
+                    endpoint.provider,
+                    endpoint.upstream_model_name,
+                    should_cooldown,
+                    exc,
+                )
+                if snapshot is not None:
+                    _restore_llm_request(llm_request, snapshot)
+            finally:
+                close_fn = getattr(agen, "aclose", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        await close_fn()
+
+    @asynccontextmanager
+    async def connect(
+        self,
+        llm_request: LlmRequest,
+    ) -> AsyncIterator[BaseLlmConnection]:
+        from saas_agent.agent_runtime.llm_gateway_health import classify_llm_gateway_error
+
+        resumption_handle = _extract_resumption_handle(llm_request)
+        if resumption_handle is not None:
+            remembered = self._recall_live_owner(llm_request)
+            if remembered is not None and 0 <= remembered < len(self._endpoints):
+                candidates: list[tuple[int, Any]] = [(remembered, self._endpoints[remembered])]
+            else:
+                candidates = [(0, self._endpoints[0])]
+        else:
+            candidates = await self._health_tracker.order_endpoints_by_health(self._endpoints)
+
+        last_pos = len(candidates) - 1
+        async with AsyncExitStack() as stack:
+            for pos, (orig_idx, endpoint) in enumerate(candidates):
+                delegate = self._delegates[orig_idx]
+                snapshot = _snapshot_llm_request(llm_request) if pos < last_pos else None
+                llm_request.model = delegate.model
+                try:
+                    conn = await stack.enter_async_context(delegate.connect(llm_request))
+                except (asyncio.CancelledError, GeneratorExit):
+                    raise
+                except Exception as exc:
+                    can_failover, should_cooldown = classify_llm_gateway_error(exc)
+                    if should_cooldown:
+                        await self._health_tracker.record_failure(endpoint.channel_id, str(exc))
+                    if not can_failover or pos == last_pos:
+                        if resumption_handle is None:
+                            annotate_transient_openai_status_code(exc)
+                        raise
+                    logger.warning(
+                        "LLM live gateway '%s' (%s/%s) failed to connect (cooldown=%s); failing over: %s",
+                        endpoint.channel_id,
+                        endpoint.provider,
+                        endpoint.upstream_model_name,
+                        should_cooldown,
+                        exc,
+                    )
+                    if snapshot is not None:
+                        _restore_llm_request(llm_request, snapshot)
+                    continue
+                await self._health_tracker.record_success(endpoint.channel_id)
+                self._remember_live_owner(llm_request, orig_idx)
+                yield conn
+                return
+
+    def _supports_dynamic_instruction_routing(self) -> bool:
+        return all(
+            getattr(d, "_supports_dynamic_instruction_routing", lambda: False)()
+            for d in self._delegates
+        )
+
+
+def _resolve_resilient_adk_model(
+    *,
+    model_provider: str,
+    model_name: str,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    model_config: Optional[dict[str, Any]] = None,
+    provider_credentials: Optional[Any] = None,
+    gateway_endpoints: Optional[Sequence[Any]] = None,
+    settings: Settings,
+) -> BaseLlm:
+    from saas_agent.agent_runtime.llm_gateway_health import (
+        ProviderCredentialsMap,
+        get_llm_health_tracker,
+    )
+
+    norm_prov = normalize_provider_name(model_provider)
+    endpoints: list[Any] = []
+
+    if gateway_endpoints:
+        endpoints = list(gateway_endpoints)
+    elif isinstance(provider_credentials, ProviderCredentialsMap):
+        pool = provider_credentials.get_pool(model_provider, model_name)
+        if pool:
+            endpoints = pool
+
+    # Strict BYOK isolation: when caller provides an explicit api_key without a pool,
+    # NEVER fall back to platform primary or platform fallback pools.
+    if not endpoints and api_key is not None:
+        return _resolve_single_adk_model(
+            model_provider=model_provider,
+            model_name=model_name,
+            api_key=api_key,
+            api_base=api_base,
+            model_config=model_config,
+            settings=settings,
+        )
+
+    if not endpoints:
+        endpoints = _build_platform_llm_endpoints(
+            model_provider=model_provider,
+            model_name=model_name,
+            cfg=settings,
+        )
+
+    if not endpoints:
+        return _resolve_single_adk_model(
+            model_provider=model_provider,
+            model_name=model_name,
+            api_key=api_key,
+            api_base=api_base,
+            model_config=model_config,
+            settings=settings,
+        )
+
+    if (
+        len(endpoints) == 1
+        and endpoints[0].upstream_model_name == model_name
+        and normalize_provider_name(endpoints[0].provider) == norm_prov
+    ):
+        ep = endpoints[0]
+        return _resolve_single_adk_model(
+            model_provider=ep.provider,
+            model_name=ep.upstream_model_name,
+            api_key=ep.api_key if ep.api_key is not None else api_key,
+            api_base=ep.api_base if ep.api_base is not None else api_base,
+            model_config=model_config,
+            settings=settings,
+        )
+
+    delegates: list[BaseLlm] = []
+    for ep in endpoints:
+        delegates.append(
+            _resolve_single_adk_model(
+                model_provider=ep.provider,
+                model_name=ep.upstream_model_name,
+                api_key=ep.api_key,
+                api_base=ep.api_base,
+                model_config=model_config,
+                settings=settings,
+            )
+        )
+
+    wrapper = ResilientGatewayLlm(model=model_name)
+    wrapper._endpoints = list(endpoints)
+    wrapper._delegates = delegates
+    wrapper._health_tracker = get_llm_health_tracker(settings)
+    return wrapper
+
+
 def resolve_adk_model(
     *,
     model_provider: str,
@@ -3344,18 +3782,21 @@ def resolve_adk_model(
     provider_credentials: Optional[
         dict[tuple[str, Optional[str]], tuple[Optional[str], Optional[str]]]
     ] = None,
+    gateway_endpoints: Optional[Sequence[Any]] = None,
     live_config: Optional[Any] = None,
     settings: Optional[Settings] = None,
 ) -> BaseLlm | str:
     """Resolve an ADK model instance (or ADK native `FallbackModel` / `CascadeLive` chain) for an Agent configuration."""
     cfg = settings or get_settings()
     norm_primary_provider = normalize_provider_name(model_provider)
-    primary = _resolve_single_adk_model(
+    primary = _resolve_resilient_adk_model(
         model_provider=model_provider,
         model_name=model_name,
         api_key=api_key,
         api_base=api_base,
         model_config=model_config,
+        provider_credentials=provider_credentials,
+        gateway_endpoints=gateway_endpoints,
         settings=cfg,
     )
     resolved_model: BaseLlm | str = primary
@@ -3366,12 +3807,13 @@ def resolve_adk_model(
                 chain.append(fb)
             elif isinstance(fb, str) and fb.strip():
                 chain.append(
-                    _resolve_single_adk_model(
+                    _resolve_resilient_adk_model(
                         model_provider=model_provider,
                         model_name=fb.strip(),
                         api_key=api_key,
                         api_base=api_base,
                         model_config=model_config,
+                        provider_credentials=provider_credentials,
                         settings=cfg,
                     )
                 )
@@ -3393,12 +3835,13 @@ def resolve_adk_model(
                 elif fb_base is None and norm_fb_provider == norm_primary_provider:
                     fb_base = api_base
                 chain.append(
-                    _resolve_single_adk_model(
+                    _resolve_resilient_adk_model(
                         model_provider=fb_provider,
                         model_name=fb_model,
                         api_key=fb_key,
                         api_base=fb_base,
                         model_config=fb.get("model_config") or model_config,
+                        provider_credentials=provider_credentials,
                         settings=cfg,
                     )
                 )

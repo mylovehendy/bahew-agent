@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import ExitStack, aclosing, suppress
 import json
 import logging
@@ -12,6 +12,7 @@ import uuid
 
 from ag_ui.core import (
     PROTOCOL_VERSION,
+    ActivitySnapshotEvent,
     BaseEvent,
     CustomEvent,
     EventType,
@@ -54,10 +55,12 @@ from saas_agent.agent_runtime.runner.a2ui_bridge import (
     prepare_a2ui_run_setup,
 )
 from saas_agent.agent_runtime.runner.event_helpers import (
+    ProviderNativeStreamTracker,
     SaasEventTranslator,
     _WhitespaceMessageGuard,
     _build_interrupt_for_tool_call,
     _extract_adk_supplemental_agui_events,
+    build_provider_native_progress_activity_content,
     build_state_delta_event,
     collect_lro_tool_names,
     build_state_snapshot_event,
@@ -234,6 +237,7 @@ class _StreamExecutorMixin:
             inference_format=a2ui_inference_format,
             client_capabilities=a2ui_client_capabilities,
         )
+        native_stream_tracker = ProviderNativeStreamTracker()
 
         def _filter_text_event(ev: BaseEvent) -> list[BaseEvent]:
             stage1 = a2ui_bridge.filter_text_event(ev)
@@ -276,6 +280,44 @@ class _StreamExecutorMixin:
         heartbeat_interval = float(
             getattr(self._settings, "model_waiting_heartbeat_seconds", 2.0) or 0.0
         )
+        def _bridge_native_progress_event(
+            custom_evt: BaseEvent,
+            *,
+            agent_name: Optional[str],
+            sub_id: Optional[str],
+        ) -> Optional[ActivitySnapshotEvent]:
+            if (
+                custom_evt.type != EventType.CUSTOM
+                or getattr(custom_evt, "name", None) != "provider_native_tool_progress"
+                or not isinstance(getattr(custom_evt, "value", None), Mapping)
+            ):
+                return None
+            payload = custom_evt.value
+            if not native_stream_tracker.should_bridge_progress_activity(payload):
+                return None
+            act_content = build_provider_native_progress_activity_content(
+                payload,
+                agent_name=agent_name,
+            )
+            if act_content is None:
+                return None
+            if bridge_plugin is not None:
+                return bridge_plugin.sync_provider_native_progress(
+                    content=act_content,
+                    subagent_run_id=sub_id,
+                )
+            msg_id = f"act_progress_{run_id}" + (f"_{sub_id}" if sub_id else "")
+            kwargs: dict[str, Any] = {
+                "type": EventType.ACTIVITY_SNAPSHOT,
+                "message_id": msg_id,
+                "activity_type": "PROGRESS",
+                "content": act_content,
+                "replace": True,
+            }
+            if sub_id is not None:
+                kwargs["subagent_run_id"] = sub_id
+            return ActivitySnapshotEvent(**kwargs)
+
         def _maybe_emit_a2ui_from_event(
             ev: BaseEvent, sub_id: Optional[str]
         ) -> list[BaseEvent]:
@@ -554,6 +596,18 @@ class _StreamExecutorMixin:
                             if not plugin_emits_ui_widgets:
                                 for widget_evt in self._extract_ui_widget_events(adk_event):
                                     yield _attr(widget_evt, active_sub_id)
+                            evt_author = getattr(adk_event, "author", None)
+                            for gem_evt in native_stream_tracker.extract_partial_gemini_progress(
+                                adk_event
+                            ):
+                                yield _attr(gem_evt, active_sub_id)
+                                progress_act = _bridge_native_progress_event(
+                                    gem_evt,
+                                    agent_name=evt_author,
+                                    sub_id=active_sub_id,
+                                )
+                                if progress_act is not None:
+                                    yield _attr(progress_act, active_sub_id)
                             for sup_evt in _extract_adk_supplemental_agui_events(
                                 adk_event,
                                 include_live_events=include_live_events,
@@ -568,6 +622,15 @@ class _StreamExecutorMixin:
                                 ):
                                     observed_mcp_approvals.append(dict(sup_evt.value))
                                 yield _attr(sup_evt, active_sub_id)
+                                progress_act = _bridge_native_progress_event(
+                                    sup_evt,
+                                    agent_name=evt_author,
+                                    sub_id=active_sub_id,
+                                )
+                                if progress_act is not None:
+                                    yield _attr(progress_act, active_sub_id)
+                            if not is_partial_evt:
+                                native_stream_tracker.on_non_partial_event(adk_event)
                 finally:
                     for pending in (adk_task, proxy_task):
                         if pending is not None and not pending.done():
