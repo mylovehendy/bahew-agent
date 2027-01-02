@@ -114,6 +114,9 @@ def apply_graceful_halt(llm_request: LlmRequest, *, reason: str) -> None:
     contents = list(getattr(llm_request, "contents", None) or [])
     contents.append(reminder_content)
     llm_request.contents = contents
+    transient_list = getattr(llm_request, "_transient_user_contents", None)
+    if isinstance(transient_list, list):
+        transient_list.append(reminder_content)
 
 
 def _canonical_json(value: Any) -> str:

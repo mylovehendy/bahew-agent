@@ -876,6 +876,7 @@ async def apply_app_blueprint(
                 enabled_tools=eff_enabled_tools,
                 mcp_servers=eff_mcp_servers,
                 skills=eff_skills,
+                plugins=eff_plugins,
                 slug=slug,
                 template_type=eff_template,
                 model_provider=agent_spec.model_provider,

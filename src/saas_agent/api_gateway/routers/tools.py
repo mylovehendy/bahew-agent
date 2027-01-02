@@ -22,6 +22,7 @@ from saas_agent.agent_runtime.mcp_skills import (
     async_validate_remote_url,
     build_mcp_toolset,
     export_builtin_skill_for_copy,
+    extract_auth_scheme_urls,
     list_builtin_skills,
     parse_skill_archive_bytes,
     resolve_effective_allow_private,
@@ -74,7 +75,11 @@ async def _validate_tool_config(
         if not raw_url:
             raise DomainError("MCP server config requires non-empty 'url'")
         await async_validate_remote_url(raw_url, allow_private=allow_private)
+        for auth_url in extract_auth_scheme_urls(config.get("auth_scheme")):
+            await async_validate_remote_url(auth_url, allow_private=allow_private)
     elif kind == "openapi":
+        for auth_url in extract_auth_scheme_urls(config.get("auth_scheme")):
+            await async_validate_remote_url(auth_url, allow_private=allow_private)
         await validate_and_parse_openapi_spec(config, allow_private=allow_private)
     elif kind == "skill":
         validate_tenant_skill_spec(config, skills_dir=skills_dir)

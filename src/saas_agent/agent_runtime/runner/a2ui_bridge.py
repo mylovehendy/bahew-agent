@@ -67,7 +67,8 @@ def prepare_a2ui_run_setup(
     inject_a2ui_tool: Optional[A2UISubAgentTool] = None
     forwarded = run_input.forwarded_props if isinstance(run_input.forwarded_props, dict) else {}
     inject_flag = forwarded.get("injectA2UITool")
-    if inject_flag:
+    explicitly_disabled = isinstance(a2ui_cfg, dict) and a2ui_cfg.get("enabled") is False
+    if inject_flag and not explicitly_disabled:
         render_drop_name = (
             inject_flag if isinstance(inject_flag, str) else RENDER_A2UI_TOOL_NAME
         )
@@ -85,10 +86,26 @@ def prepare_a2ui_run_setup(
                     inference_format=a2ui_inference_format,
                     settings=settings,
                 )
-            inject_a2ui_tool = build_a2ui_subagent_tool(
-                model=root_agent.canonical_model,
-                schema_manager=a2ui_schema_manager,
-            )
+            inject_kwargs: dict[str, Any] = {
+                "model": root_agent.canonical_model,
+                "schema_manager": a2ui_schema_manager,
+            }
+            if isinstance(a2ui_cfg, dict):
+                for key in (
+                    "role_description",
+                    "workflow_description",
+                    "ui_description",
+                    "guidelines",
+                    "max_attempts",
+                    "attempt_timeout_seconds",
+                    "total_timeout_seconds",
+                    "max_calls_per_run",
+                    "min_remaining_run_seconds",
+                    "subagent_max_tokens",
+                ):
+                    if a2ui_cfg.get(key) is not None:
+                        inject_kwargs[key] = a2ui_cfg[key]
+            inject_a2ui_tool = build_a2ui_subagent_tool(**inject_kwargs)
             a2ui_mode = a2ui_mode or "tool"
 
     return A2uiRunSetup(
@@ -211,6 +228,7 @@ class A2uiStreamBridge:
                         "A2UI tool result operations failed validation: %s",
                         validation["errors"],
                     )
+                    return []
                 tc_id = getattr(ev, "tool_call_id", None) or uuid.uuid4().hex[:8]
                 msg_id = f"a2ui-surface-{tc_id}"
                 snap = self._build_snapshot(message_id=msg_id, operations=ops)

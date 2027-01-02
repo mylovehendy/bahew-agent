@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 import copy
 import logging
 from typing import Any, Optional
@@ -12,14 +13,16 @@ from ag_ui_adk.a2ui_tool import A2UISubAgentTool
 from ag_ui_adk.client_proxy_toolset import ClientProxyToolset
 from ag_ui_adk.config import PredictStateMapping
 from google.adk.agents import BaseAgent, LlmAgent
+from google.adk.agents.mcp_instruction_provider import McpInstructionProvider
 try:
     from google.adk.flows.llm_flows.extensions._agent_transfer import (
-        get_transfer_targets,
+        _get_transfer_targets as get_transfer_targets,
     )
 except ImportError:
     from google.adk.flows.llm_flows.agent_transfer import (
         _get_transfer_targets as get_transfer_targets,
     )
+from google.adk.tools._node_tool import NodeTool
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.base_toolset import BaseToolset
@@ -135,8 +138,55 @@ def _shallow_copy_workflow_graph(graph: Any) -> Any:
     return graph.model_copy(update={"edges": new_edges, "nodes": new_nodes})
 
 
+def iter_agent_tree_nodes(root: Any) -> Iterator[Any]:
+    """Yield every unique node across `sub_agents`, `Workflow.graph`, `_ParallelWorker`, `Node`, `AgentTool`, and `NodeTool`."""
+    if root is None:
+        return
+    visited: set[int] = set()
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in visited:
+            continue
+        if node is START or getattr(node, "name", None) == START.name:
+            continue
+        visited.add(id(node))
+        yield node
+
+        iter_static = getattr(node, "_iter_static_children", None)
+        if callable(iter_static):
+            try:
+                for child in iter_static():
+                    if child is not None:
+                        stack.append(child)
+            except Exception:
+                pass
+
+        for tool in getattr(node, "tools", None) or ():
+            if isinstance(tool, AgentTool) and getattr(tool, "agent", None) is not None:
+                stack.append(tool.agent)
+            elif isinstance(tool, NodeTool) and getattr(tool, "node", None) is not None:
+                stack.append(tool.node)
+            elif getattr(tool, "agent", None) is not None:
+                stack.append(tool.agent)
+        for sub in getattr(node, "sub_agents", None) or ():
+            stack.append(sub)
+        graph = getattr(node, "graph", None)
+        if graph is not None:
+            for wf_node in getattr(graph, "nodes", None) or ():
+                if wf_node is START or getattr(wf_node, "name", None) == START.name:
+                    continue
+                stack.append(wf_node)
+        inner_pw = getattr(node, "_node", None)
+        if inner_pw is not None:
+            stack.append(inner_pw)
+        inner_node = getattr(node, "_inner_node", None)
+        if inner_node is not None:
+            stack.append(inner_node)
+
+
 def _shallow_copy_agent_tree(agent: Any) -> Any:
-    """Shallow-copy an ADK agent tree including `sub_agents`, `AgentTool.agent`, and `Workflow.graph`."""
+    """Shallow-copy an ADK agent tree including `sub_agents`, `AgentTool`, `NodeTool`, `_ParallelWorker`, and `Workflow.graph`."""
     try:
         copied = agent.model_copy(deep=False)
     except AttributeError:
@@ -156,6 +206,10 @@ def _shallow_copy_agent_tree(agent: Any) -> Any:
             if isinstance(t, AgentTool) and getattr(t, "agent", None) is not None:
                 t_copy = copy.copy(t)
                 t_copy.agent = _shallow_copy_agent_tree(t.agent)
+                kept_tools.append(t_copy)
+            elif isinstance(t, NodeTool) and getattr(t, "node", None) is not None:
+                t_copy = copy.copy(t)
+                t_copy.node = _shallow_copy_agent_tree(t.node)
                 kept_tools.append(t_copy)
             else:
                 kept_tools.append(t)
@@ -191,6 +245,11 @@ def _shallow_copy_agent_tree(agent: Any) -> Any:
         copied.tools = kept_tools
         object.__setattr__(copied, "_constructed_mode_tools", rebuilt_mode_tools)
 
+    if getattr(agent, "_node", None) is not None:
+        object.__setattr__(copied, "_node", _shallow_copy_agent_tree(agent._node))
+    if getattr(agent, "_inner_node", None) is not None:
+        object.__setattr__(copied, "_inner_node", _shallow_copy_agent_tree(agent._inner_node))
+
     if isinstance(copied, Workflow) and getattr(copied, "graph", None) is not None:
         copied.graph = _shallow_copy_workflow_graph(copied.graph)
     return copied
@@ -212,13 +271,7 @@ def _tool_declaration_name(tool: Any) -> Optional[str]:
 
 def _sanitize_agent_tree_tools(root_agent: Any) -> Any:
     """Strip static `transfer_to_agent` when ADK auto-injects it, and deduplicate tool names per node."""
-    visited: set[int] = set()
-
-    def _visit(node: Any) -> None:
-        if node is None or id(node) in visited:
-            return
-        visited.add(id(node))
-
+    for node in iter_agent_tree_nodes(root_agent):
         if isinstance(node, LlmAgent) and isinstance(getattr(node, "tools", None), list):
             has_transfer_targets = bool(get_transfer_targets(node))
             seen_names: set[str] = set()
@@ -249,74 +302,25 @@ def _sanitize_agent_tree_tools(root_agent: Any) -> Any:
 
             if changed:
                 node.tools[:] = filtered_tools
-
-        for tool in getattr(node, "tools", None) or ():
-            if isinstance(tool, AgentTool) and getattr(tool, "agent", None) is not None:
-                _visit(tool.agent)
-        for sub in getattr(node, "sub_agents", None) or ():
-            _visit(sub)
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            for wf_node in getattr(node.graph, "nodes", None) or ():
-                if wf_node is START or getattr(wf_node, "name", None) == START.name:
-                    continue
-                _visit(wf_node)
-
-    _visit(root_agent)
     return root_agent
 
 
 def _collect_output_schema_agent_names(root: Any) -> set[str]:
     """Collect names of `LlmAgent` nodes declaring `output_schema` so structured outputs stay hidden."""
-    names: set[str] = set()
-    visited: set[int] = set()
-
-    def _visit(node: Any) -> None:
-        if node is None or id(node) in visited:
-            return
-        visited.add(id(node))
-        if isinstance(node, LlmAgent) and getattr(node, "output_schema", None):
-            names.add(node.name)
-        for tool in getattr(node, "tools", None) or ():
-            if isinstance(tool, AgentTool) and getattr(tool, "agent", None) is not None:
-                _visit(tool.agent)
-        for sub in getattr(node, "sub_agents", None) or ():
-            _visit(sub)
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            for wf_node in getattr(node.graph, "nodes", None) or ():
-                if wf_node is START or getattr(wf_node, "name", None) == START.name:
-                    continue
-                _visit(wf_node)
-
-    _visit(root)
-    return names
+    return {
+        node.name
+        for node in iter_agent_tree_nodes(root)
+        if isinstance(node, LlmAgent) and getattr(node, "output_schema", None)
+    }
 
 
 def _tree_contains_agui_toolset(root: Any) -> bool:
     """Return True if any `LlmAgent` in the tree holds an `AGUIToolset` or `A2UISubAgentTool`."""
-    visited: set[int] = set()
-
-    def _visit(node: Any) -> bool:
-        if node is None or id(node) in visited:
-            return False
-        visited.add(id(node))
+    for node in iter_agent_tree_nodes(root):
         for tool in getattr(node, "tools", None) or ():
             if isinstance(tool, (AGUIToolset, A2UISubAgentTool)):
                 return True
-            if isinstance(tool, AgentTool) and getattr(tool, "agent", None) is not None:
-                if _visit(tool.agent):
-                    return True
-        for sub in getattr(node, "sub_agents", None) or ():
-            if _visit(sub):
-                return True
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            for wf_node in getattr(node.graph, "nodes", None) or ():
-                if wf_node is START or getattr(wf_node, "name", None) == START.name:
-                    continue
-                if _visit(wf_node):
-                    return True
-        return False
-
-    return _visit(root)
+    return False
 
 
 def _replace_agui_toolsets_in_tree(
@@ -336,12 +340,8 @@ def _replace_agui_toolsets_in_tree(
     copied_root = _shallow_copy_agent_tree(root_agent)
     created_proxies: list[ClientProxyToolset] = []
     lro_set = long_running_tool_ids if long_running_tool_ids is not None else set()
-    visited: set[int] = set()
 
-    def _visit(node: Any) -> None:
-        if node is None or id(node) in visited:
-            return
-        visited.add(id(node))
+    for node in iter_agent_tree_nodes(copied_root):
         if isinstance(node, LlmAgent) and getattr(node, "tools", None):
             new_tools: list[Any] = []
             replaced = False
@@ -367,18 +367,7 @@ def _replace_agui_toolsets_in_tree(
                     new_tools.append(tool)
             if replaced:
                 node.tools = new_tools
-        for tool in getattr(node, "tools", None) or ():
-            if isinstance(tool, AgentTool) and getattr(tool, "agent", None) is not None:
-                _visit(tool.agent)
-        for sub in getattr(node, "sub_agents", None) or ():
-            _visit(sub)
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            for wf_node in getattr(node.graph, "nodes", None) or ():
-                if wf_node is START or getattr(wf_node, "name", None) == START.name:
-                    continue
-                _visit(wf_node)
 
-    _visit(copied_root)
     if (
         inject_a2ui_tool is not None
         and isinstance(copied_root, LlmAgent)
@@ -395,37 +384,57 @@ def _replace_agui_toolsets_in_tree(
 
 
 def collect_pooled_mcp_toolsets(root: Any) -> list[_PooledMcpToolset]:
-    collected: list[_PooledMcpToolset] = []
-    visited: set[int] = set()
+    return [
+        t
+        for node in iter_agent_tree_nodes(root)
+        for t in getattr(node, "tools", None) or ()
+        if isinstance(t, _PooledMcpToolset)
+    ]
 
-    def _visit(node: Any) -> None:
-        if node is None or id(node) in visited:
-            return
-        visited.add(id(node))
-        for t in getattr(node, "tools", None) or ():
-            if isinstance(t, _PooledMcpToolset):
-                collected.append(t)
-            elif isinstance(t, AgentTool) and getattr(t, "agent", None) is not None:
-                _visit(t.agent)
-        for sub in getattr(node, "sub_agents", None) or ():
-            _visit(sub)
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            for wf_node in getattr(node.graph, "nodes", None) or ():
-                _visit(wf_node)
 
-    _visit(root)
-    return collected
+def collect_node_external_resources(root: Any) -> list[Any]:
+    """Collect `RemoteA2aAgent` instances and `McpInstructionProvider` session managers for teardown."""
+    resources: list[Any] = []
+    seen: set[int] = set()
+    for node in iter_agent_tree_nodes(root):
+        if callable(getattr(node, "cleanup", None)) and id(node) not in seen:
+            seen.add(id(node))
+            resources.append(node)
+        inst = getattr(node, "instruction", None)
+        mcp_inst = (
+            inst
+            if isinstance(inst, McpInstructionProvider)
+            else getattr(inst, "_mcp_instruction_provider", None)
+        )
+        if mcp_inst is not None:
+            mgr = getattr(mcp_inst, "_mcp_session_manager", None)
+            if mgr is not None and callable(getattr(mgr, "close", None)) and id(mgr) not in seen:
+                seen.add(id(mgr))
+                resources.append(mgr)
+    return resources
+
+
+async def close_node_external_resources(root_node: Any) -> None:
+    """Close `RemoteA2aAgent` HTTP clients and `McpInstructionProvider` sessions on a node tree."""
+    for res in collect_node_external_resources(root_node):
+        fn = getattr(res, "cleanup", None) or getattr(res, "close", None)
+        if not callable(fn):
+            continue
+        try:
+            out = fn()
+            if hasattr(out, "__await__"):
+                await out
+        except Exception:
+            logger.warning(
+                "Failed closing external node resource %s",
+                type(res).__name__,
+                exc_info=True,
+            )
 
 
 async def close_unpooled_node_toolsets(root_node: Any) -> None:
-    """Close non-pooled toolsets on an ephemeral or uncached sub-agent tree."""
-    visited: set[int] = set()
-    stack: list[Any] = [root_node] if root_node is not None else []
-    while stack:
-        node = stack.pop()
-        if node is None or id(node) in visited:
-            continue
-        visited.add(id(node))
+    """Close non-pooled toolsets, RemoteA2aAgent pools, and McpInstructionProvider sessions."""
+    for node in iter_agent_tree_nodes(root_node):
         for t in getattr(node, "tools", None) or ():
             t_close = getattr(t, "close", None)
             if callable(t_close) and not isinstance(t, _PooledMcpToolset):
@@ -439,8 +448,4 @@ async def close_unpooled_node_toolsets(root_node: Any) -> None:
                         type(t).__name__,
                         exc_info=True,
                     )
-            if isinstance(t, AgentTool) and getattr(t, "agent", None) is not None:
-                stack.append(t.agent)
-        stack.extend(getattr(node, "sub_agents", None) or ())
-        if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-            stack.extend(getattr(node.graph, "nodes", None) or ())
+    await close_node_external_resources(root_node)

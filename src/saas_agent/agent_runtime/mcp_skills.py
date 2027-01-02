@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import inspect
 import io
 import ipaddress
@@ -32,6 +33,7 @@ import logging
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import socket
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 import uuid
@@ -96,6 +98,7 @@ _MCP_PROGRESS_CALLBACK_REGISTRY: dict[str, Callable[..., Any]] = {}
 _MCP_ELICITATION_CALLBACK_REGISTRY: dict[str, Callable[..., Any]] = {}
 _MCP_SAMPLING_CALLBACK_REGISTRY: dict[str, Callable[..., Any]] = {}
 _MCP_MESSAGE_HANDLER_REGISTRY: dict[str, Callable[..., Any]] = {}
+_MCP_CONFIRMATION_PREDICATE_REGISTRY: dict[str, Callable[..., Any]] = {}
 
 
 def register_mcp_header_provider(name: str, provider: Callable[..., Any]) -> None:
@@ -123,6 +126,11 @@ def register_mcp_message_handler(name: str, handler: Callable[..., Any]) -> None
     _MCP_MESSAGE_HANDLER_REGISTRY[str(name).strip().lower()] = handler
 
 
+def register_mcp_confirmation_predicate(name: str, predicate: Callable[..., Any]) -> None:
+    """Register a named `McpToolset(require_confirmation=...)` callable predicate."""
+    _MCP_CONFIRMATION_PREDICATE_REGISTRY[str(name).strip().lower()] = predicate
+
+
 class SaasLoadMcpResourceTool(LoadMcpResourceTool):
     """Minimal compatibility subclass of ADK `LoadMcpResourceTool` using public APIs only.
 
@@ -131,9 +139,20 @@ class SaasLoadMcpResourceTool(LoadMcpResourceTool):
     ``run_async`` session history for subsequent conversation turns.
     """
 
-    def __init__(self, mcp_toolset: McpToolset) -> None:
+    def __init__(
+        self,
+        mcp_toolset: McpToolset,
+        *,
+        name: Optional[str] = None,
+    ) -> None:
         super().__init__(mcp_toolset=mcp_toolset)
         self.mcp_toolset = mcp_toolset
+        if name and str(name).strip():
+            self.name = str(name).strip()
+        else:
+            prefix = getattr(mcp_toolset, "tool_name_prefix", None)
+            if prefix:
+                self.name = f"{prefix}_load_mcp_resource" if not str(prefix).endswith("_") else f"{prefix}load_mcp_resource"
 
     @staticmethod
     def _convert_mcp_content(content: Any, resource_name: str) -> types.Part:
@@ -189,17 +208,20 @@ class SaasLoadMcpResourceTool(LoadMcpResourceTool):
 
         if not current_fr_parts:
             if resource_names:
-                llm_request.append_instructions(
-                    [
-                        f"""You have a list of MCP resources:
+                inst_texts = [
+                    f"""You have a list of MCP resources:
 {json.dumps(resource_names)}
 
 When the user asks questions about any of the resources, you should call the
-`load_mcp_resource` function to load the resource. Always call load_mcp_resource
+`{self.name}` function to load the resource. Always call {self.name}
 before answering questions related to the resources.
 """
-                    ]
-                )
+                ]
+                append_dyn = getattr(llm_request, "_append_dynamic_instructions", None)
+                if callable(append_dyn):
+                    append_dyn(inst_texts)
+                else:
+                    llm_request.append_instructions(inst_texts)
             return
 
         loaded_count = 0
@@ -226,17 +248,22 @@ before answering questions related to the resources.
                     )
                     for content in contents:
                         part_item = self._convert_mcp_content(content, resource_name)
-                        llm_request.contents.append(
-                            types.Content(
-                                role="user",
-                                parts=[
-                                    types.Part.from_text(
-                                        text=f"Resource {resource_name} is:"
-                                    ),
-                                    part_item,
-                                ],
-                            )
+                        resource_msg = types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(
+                                    text=f"Resource {resource_name} is:"
+                                ),
+                                part_item,
+                            ],
                         )
+                        insert_transient = getattr(
+                            llm_request, "_insert_transient_user_content", None
+                        )
+                        if callable(insert_transient):
+                            insert_transient([resource_msg])
+                        else:
+                            llm_request.contents.append(resource_msg)
                         loaded_count += 1
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     logger.warning(
@@ -247,8 +274,8 @@ before answering questions related to the resources.
         if loaded_count > 0:
             status_text = (
                 "resource contents are attached in the user message below for this "
-                "request. read them directly and answer the user without calling "
-                "load_mcp_resource again in this turn."
+                f"request. read them directly and answer the user without calling "
+                f"{self.name} again in this turn."
             )
         elif resource_names:
             status_text = (
@@ -262,19 +289,39 @@ before answering questions related to the resources.
 
 
 class SaasMcpToolset(McpToolset):
-    """`McpToolset` adapter replacing `LoadMcpResourceTool` with `SaasLoadMcpResourceTool`."""
+    """`McpToolset` adapter replacing `LoadMcpResourceTool` with `SaasLoadMcpResourceTool` and per-tool confirmation."""
+
+    def __init__(
+        self,
+        *args: Any,
+        confirm_tool_names: Optional[frozenset[str]] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._confirm_tool_names: frozenset[str] = confirm_tool_names or frozenset()
 
     @override
     async def get_tools(
         self, readonly_context: Optional[ReadonlyContext] = None
     ) -> list[BaseTool]:
         tools = await super().get_tools(readonly_context=readonly_context)
-        return [
-            SaasLoadMcpResourceTool(mcp_toolset=self)
-            if isinstance(tool, LoadMcpResourceTool)
-            else tool
-            for tool in tools
-        ]
+        prefix = getattr(self, "tool_name_prefix", None)
+        prefix_str = f"{prefix}_" if prefix and not str(prefix).endswith("_") else (str(prefix) if prefix else "")
+        out: list[BaseTool] = []
+        for tool in tools:
+            if isinstance(tool, LoadMcpResourceTool):
+                out.append(SaasLoadMcpResourceTool(mcp_toolset=self, name=getattr(tool, "name", None)))
+                continue
+            if self._confirm_tool_names:
+                t_name = str(getattr(tool, "name", "") or "")
+                unprefixed = t_name[len(prefix_str) :] if prefix_str and t_name.startswith(prefix_str) else t_name
+                if t_name in self._confirm_tool_names or unprefixed in self._confirm_tool_names:
+                    cloned = copy.copy(tool)
+                    cloned._require_confirmation = True  # type: ignore[attr-defined]
+                    out.append(cloned)
+                    continue
+            out.append(tool)
+        return out
 
 
 class _PooledMcpToolset(SaasMcpToolset):
@@ -531,8 +578,8 @@ def build_adk_skill_from_spec(
         base_resolved = skills_dir.resolve()
         if not base_resolved.is_dir():
             raise DomainError(f"Configured skills_dir does not exist: '{skills_dir}'")
-        loaded_map = load_skills_from_dir(base_resolved)
-        return list(loaded_map.values())
+        loaded = load_skills_from_dir(base_resolved)
+        return list(loaded.values()) if isinstance(loaded, dict) else list(loaded)
 
     if dir_ref or source == "directory":
         if not dir_ref:
@@ -548,9 +595,20 @@ def build_adk_skill_from_spec(
             )
         resources = _build_skill_resources(skill_spec) if skill_spec.get("resources") else None
         try:
-            return [load_skill_from_markdown(raw_markdown, resources=resources)]
+            skill_obj = load_skill_from_markdown(raw_markdown, resources=resources)
         except ValueError as exc:
             raise DomainError(f"Invalid SKILL.md markdown: {exc}") from exc
+        meta = dict(skill_obj.frontmatter.metadata or {})
+        if "adk_inject_state" in meta:
+            meta.pop("adk_inject_state", None)
+            skill_obj = skill_obj.model_copy(
+                update={
+                    "frontmatter": skill_obj.frontmatter.model_copy(
+                        update={"metadata": meta}
+                    )
+                }
+            )
+        return [skill_obj]
 
     raw_name = str(skill_spec.get("name", "custom-skill")).strip()
     norm_name = normalize_skill_name(raw_name)
@@ -562,6 +620,7 @@ def build_adk_skill_from_spec(
         instructions = f"Follow the instructions for skill '{norm_name}': {description}"
 
     metadata = dict(skill_spec.get("metadata") or {})
+    metadata.pop("adk_inject_state", None)
     if raw_name and raw_name != norm_name:
         metadata.setdefault("display_name", raw_name)
 
@@ -891,6 +950,24 @@ def validate_tenant_skill_spec(
 
     if not built:
         raise DomainError("Skill specification produced no valid ADK Skill")
+    # Check raw frontmatter metadata before defense-in-depth stripping in build_adk_skill_from_spec.
+    raw_meta = skill_spec.get("metadata")
+    if isinstance(raw_meta, dict) and raw_meta.get("adk_inject_state"):
+        raise PermissionDeniedError(
+            "Skill frontmatter metadata 'adk_inject_state' is not permitted in multi-tenant skills"
+        )
+    raw_md = skill_spec.get("markdown") or skill_spec.get("skill_markdown")
+    if isinstance(raw_md, str) and raw_md.strip():
+        try:
+            parsed_raw = load_skill_from_markdown(raw_md)
+        except (ValueError, ValidationError):
+            parsed_raw = None
+        if parsed_raw is not None and (parsed_raw.frontmatter.metadata or {}).get(
+            "adk_inject_state"
+        ):
+            raise PermissionDeniedError(
+                "Skill frontmatter metadata 'adk_inject_state' is not permitted in multi-tenant skills"
+            )
     return built[0]
 
 
@@ -1110,12 +1187,21 @@ class AppPostgresSkillRegistry(SkillRegistry):
         settings: Optional[Settings] = None,
         max_results: int = 8,
         include_builtin_skills: bool = False,
+        cache_ttl_seconds: float = 30.0,
     ) -> None:
         self._app_id = app_id
         self._db_manager = db_manager
         self._settings = settings or get_settings()
         self._max_results = max(1, min(int(max_results), 50))
         self._include_builtin_skills = bool(include_builtin_skills)
+        self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._cached_entries: Optional[list[tuple[str, skill_models.Skill]]] = None
+        self._cache_expires_at: float = 0.0
+
+    def invalidate(self) -> None:
+        """Clear cached app skill entries so the next query reloads from PostgreSQL."""
+        self._cached_entries = None
+        self._cache_expires_at = 0.0
 
     @override
     def search_tool_description(self) -> str:
@@ -1131,6 +1217,13 @@ class AppPostgresSkillRegistry(SkillRegistry):
         )
 
     async def _load_app_skill_entries(self) -> list[tuple[str, skill_models.Skill]]:
+        if (
+            self._cache_ttl_seconds > 0.0
+            and self._cached_entries is not None
+            and time.monotonic() < self._cache_expires_at
+        ):
+            return list(self._cached_entries)
+
         from saas_agent.domain.repositories import ToolRepository
 
         base_skills_dir = (
@@ -1180,6 +1273,9 @@ class AppPostgresSkillRegistry(SkillRegistry):
                         entries.append((skill_obj.name, skill_obj))
                         seen_names.add(skill_obj.name)
 
+        if self._cache_ttl_seconds > 0.0:
+            self._cached_entries = list(entries)
+            self._cache_expires_at = time.monotonic() + self._cache_ttl_seconds
         return entries
 
     @override
@@ -1344,6 +1440,11 @@ def build_skill_toolset(
         return None
 
     effective_executor = None if environment is not None else (code_executor or resolve_skill_code_executor(cfg))
+    resolved_lifecycle = _resolve_skill_lifecycle_config(lifecycle_config)
+    if resolved_lifecycle is not None:
+        from google.adk.features import FeatureName, override_feature_enabled
+
+        override_feature_enabled(FeatureName.SKILL_LIFECYCLE, True)
     ts_kwargs: dict[str, Any] = {
         "skills": list(resolved_by_name.values()) or None,
         "registry": resolved_registry,
@@ -1352,7 +1453,7 @@ def build_skill_toolset(
         "save_output_artifacts": bool(save_output_artifacts and effective_executor is not None),
         "additional_tools": list(additional_tools) if additional_tools else None,
         "discovery_mode": _resolve_skill_discovery_mode(discovery_mode),
-        "lifecycle_config": _resolve_skill_lifecycle_config(lifecycle_config),
+        "lifecycle_config": resolved_lifecycle,
     }
     if skills_folder is not None:
         ts_kwargs["skills_folder"] = str(skills_folder)
@@ -1364,10 +1465,37 @@ def build_skill_toolset(
 _METADATA_HOSTS = frozenset(
     {
         "metadata",
+        "metadata.goog",
         "metadata.google.internal",
         "169.254.169.254",
+        "100.100.100.200",
     }
 )
+
+
+def extract_auth_scheme_urls(raw_scheme: Any) -> list[str]:
+    """Collect outbound OAuth2/OIDC URLs from an auth scheme dict or model for SSRF validation."""
+    if raw_scheme is None:
+        return []
+    if hasattr(raw_scheme, "model_dump"):
+        raw_scheme = raw_scheme.model_dump(exclude_none=True)
+    if not isinstance(raw_scheme, Mapping):
+        return []
+    urls: list[str] = []
+    for key in ("openIdConnectUrl", "open_id_connect_url", "issuer_url", "token_endpoint"):
+        val = raw_scheme.get(key)
+        if isinstance(val, str) and val.strip():
+            urls.append(val.strip())
+    flows = raw_scheme.get("flows")
+    if isinstance(flows, Mapping):
+        for flow_name in ("authorizationCode", "authorization_code", "implicit", "password", "clientCredentials", "client_credentials"):
+            flow = flows.get(flow_name)
+            if isinstance(flow, Mapping):
+                for url_key in ("authorizationUrl", "authorization_url", "tokenUrl", "token_url", "refreshUrl", "refresh_url"):
+                    val = flow.get(url_key)
+                    if isinstance(val, str) and val.strip():
+                        urls.append(val.strip())
+    return urls
 
 
 def resolve_effective_allow_private(
@@ -1387,12 +1515,13 @@ def resolve_effective_allow_private(
 def _check_resolved_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, target: str, allow_private: bool) -> None:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
-    if str(ip_obj) == "169.254.169.254" or ip_obj.is_link_local:
+    if str(ip_obj) in ("169.254.169.254", "100.100.100.200") or ip_obj.is_link_local:
         raise PermissionDeniedError(
             f"Access to link-local/metadata IP '{target}' is blocked"
         )
     if not allow_private and (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
@@ -1416,10 +1545,12 @@ def _precheck_remote_url_host(
         raise PermissionDeniedError(
             f"Unsupported remote URL scheme '{scheme}': only http/https are permitted"
         )
-    hostname = (parsed.hostname or "").strip().lower()
+    if "\\" in (parsed.netloc or ""):
+        raise PermissionDeniedError("Remote URL netloc must not contain backslashes")
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise DomainError("Remote URL is missing a valid hostname")
-    if hostname in _METADATA_HOSTS:
+    if hostname in _METADATA_HOSTS or hostname.endswith(".metadata.goog"):
         raise PermissionDeniedError(
             f"Access to cloud metadata host '{hostname}' is blocked"
         )
@@ -1535,12 +1666,15 @@ def build_mcp_connection_params(
             timeout=timeout,
             sse_read_timeout=sse_read_timeout,
         )
-    return StreamableHTTPConnectionParams(
-        url=url,
-        headers=headers,
-        timeout=timeout,
-        sse_read_timeout=sse_read_timeout,
-    )
+    http_kwargs: dict[str, Any] = {
+        "url": url,
+        "headers": headers,
+        "timeout": timeout,
+        "sse_read_timeout": sse_read_timeout,
+    }
+    if mcp_spec.get("terminate_on_close") is not None:
+        http_kwargs["terminate_on_close"] = bool(mcp_spec["terminate_on_close"])
+    return StreamableHTTPConnectionParams(**http_kwargs)
 
 
 def _resolve_mcp_callable(
@@ -1564,7 +1698,7 @@ def _resolve_mcp_callable(
     raise DomainError(f"Invalid MCP {kind} configuration: expected callable or registered name")
 
 
-def _default_log_progress_callback(
+async def _default_log_progress_callback(
     progress: float,
     total: Optional[float],
     message: Optional[str],
@@ -1677,10 +1811,39 @@ def build_mcp_toolset(
 
     tool_filter = mcp_spec.get("tool_filter")
     tool_name_prefix = mcp_spec.get("tool_name_prefix")
-    require_confirmation = bool(mcp_spec.get("require_confirmation", False))
+    raw_confirm = mcp_spec.get("require_confirmation", False)
+    confirm_tool_names: Optional[frozenset[str]] = None
+    if raw_confirm is None or isinstance(raw_confirm, bool):
+        require_confirmation: bool | Callable[..., Any] = bool(raw_confirm)
+    elif callable(raw_confirm):
+        require_confirmation = raw_confirm
+    elif isinstance(raw_confirm, str):
+        resolved_pred = _resolve_mcp_callable(
+            raw_confirm,
+            _MCP_CONFIRMATION_PREDICATE_REGISTRY,
+            kind="require_confirmation",
+        )
+        require_confirmation = resolved_pred if resolved_pred is not None else False
+    elif isinstance(raw_confirm, (list, tuple, set)):
+        require_confirmation = False
+        confirm_tool_names = frozenset(
+            str(n).strip() for n in raw_confirm if str(n).strip()
+        )
+    else:
+        raise DomainError(
+            "Invalid MCP require_confirmation configuration: expected bool, callable, "
+            "registered predicate name, or list of tool names"
+        )
     use_mcp_resources = bool(mcp_spec.get("use_mcp_resources", False))
     cache_ttl = mcp_spec.get("tool_list_cache_ttl_seconds")
     credential_key = mcp_spec.get("credential_key")
+    effective_allow_private = resolve_effective_allow_private(
+        mcp_spec,
+        server_allow_private=allow_private_urls,
+        default_when_allowed=True,
+    )
+    for auth_url in extract_auth_scheme_urls(mcp_spec.get("auth_scheme")):
+        validate_remote_url(auth_url, allow_private=effective_allow_private)
     auth_scheme, auth_credential = _parse_auth_scheme_and_credential(mcp_spec)
 
     header_provider = _build_mcp_header_provider(
@@ -1746,6 +1909,8 @@ def build_mcp_toolset(
             )
         toolset_kwargs["include_output_schema"] = bool(mcp_spec["include_output_schema"])
 
+    if confirm_tool_names is not None:
+        toolset_kwargs["confirm_tool_names"] = confirm_tool_names
     toolset_cls = _PooledMcpToolset if pooled else SaasMcpToolset
     return toolset_cls(**toolset_kwargs)
 
@@ -1821,6 +1986,8 @@ def build_openapi_toolset(
         server_allow_private=server_allow_private,
         default_when_allowed=False,
     )
+    for auth_url in extract_auth_scheme_urls(openapi_spec.get("auth_scheme")):
+        validate_remote_url(auth_url, allow_private=effective_allow_private)
 
     return OpenAPIToolset(
         spec_dict=spec_dict if isinstance(spec_dict, dict) else None,

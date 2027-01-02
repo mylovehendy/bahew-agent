@@ -97,7 +97,33 @@ _INTERNAL_STATE_KEYS: frozenset[str] = frozenset(
         "lro_tool_call_id_remap",
     }
 )
-_INTERNAL_STATE_PREFIXES: tuple[str, ...] = ("_ag_ui_", "_adk_", "temp:", "app:", "system:")
+_INTERNAL_STATE_PREFIXES: tuple[str, ...] = (
+    "_ag_ui_",
+    "_adk_",
+    "_saas_",
+    "temp:",
+    "app:",
+    "system:",
+    "adk_oauth_state:",
+    "adk_oauth_credential:",
+    "multimodal_tool_results_plugin:",
+    "grounding:session_fact:",
+    "ui:register:",
+    "ui:emitted:",
+)
+_INTERNAL_STATE_SUFFIXES: tuple[str, ...] = (
+    "_existing_exchanged_credential",
+    ":pending_delta",
+)
+
+
+def is_always_internal_state_key(key: str) -> bool:
+    """Return True if a state key is unconditionally internal (never exposed to clients)."""
+    return (
+        key in _INTERNAL_STATE_KEYS
+        or key.startswith(_INTERNAL_STATE_PREFIXES)
+        or key.endswith(_INTERNAL_STATE_SUFFIXES)
+    )
 
 
 def validate_user_scoped_state_whitelist(raw_keys: Any) -> frozenset[str]:
@@ -131,9 +157,7 @@ def filter_inbound_client_state(
     cleaned: dict[str, Any] = {}
     for raw_k, val in state.items():
         ks = str(raw_k)
-        if ks in _INTERNAL_STATE_KEYS or ks.startswith(_INTERNAL_STATE_PREFIXES):
-            continue
-        if ks.startswith("user:") and ks not in allowed:
+        if is_internal_state_key(ks, allowed_user_keys=allowed):
             continue
         cleaned[ks] = val
     return cleaned
@@ -145,9 +169,7 @@ def is_internal_state_key(
     allowed_user_keys: Optional[AbstractSet[str]] = None,
 ) -> bool:
     """Return True if a session state key is internal or un-whitelisted scoped state."""
-    if key in _INTERNAL_STATE_KEYS:
-        return True
-    if key.startswith(_INTERNAL_STATE_PREFIXES):
+    if is_always_internal_state_key(key):
         return True
     if key.startswith("user:"):
         return not (allowed_user_keys is not None and key in allowed_user_keys)

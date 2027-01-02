@@ -373,7 +373,6 @@ class StagedA2uiPlugin(BasePlugin):
         super().__init__(name=name)
         parsed = [_parse_widget_spec(w) for w in widgets]
         self._registry = StagedWidgetRegistry(parsed)
-        self._emit_ui_widgets = True
         self.last_outcomes: list[EmissionOutcome] = []
 
     @property

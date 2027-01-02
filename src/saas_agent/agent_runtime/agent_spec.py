@@ -20,8 +20,51 @@ from pydantic import (
 )
 
 from saas_agent.agent_runtime.safety_judge import LLM_SAFETY_JUDGE_PLUGIN_TYPES
-from saas_agent.domain.exceptions import DomainError
+from saas_agent.domain.exceptions import DomainError, PermissionDeniedError
 from saas_agent.domain.models import AgentModel
+
+FORBIDDEN_TENANT_HTTP_OPTIONS_KEYS: frozenset[str] = frozenset(
+    {
+        "base_url",
+        "base_url_resource_scope",
+        "headers",
+        "client_args",
+        "async_client_args",
+        "httpx_client",
+        "httpx_async_client",
+        "aiohttp_client",
+    }
+)
+
+
+def validate_tenant_http_options(
+    raw_http: Any,
+    *,
+    field_path: str,
+) -> Any:
+    """Validate tenant-supplied `HttpOptions`, blocking SSRF/credential-exfiltration fields."""
+    if raw_http is None:
+        return None
+    from google.genai import types
+
+    if isinstance(raw_http, types.HttpOptions):
+        for key in FORBIDDEN_TENANT_HTTP_OPTIONS_KEYS:
+            if getattr(raw_http, key, None) is not None:
+                raise PermissionDeniedError(
+                    f"{field_path}.{key} is not permitted in tenant agent config"
+                )
+        return raw_http
+    if isinstance(raw_http, dict):
+        for key in FORBIDDEN_TENANT_HTTP_OPTIONS_KEYS:
+            if raw_http.get(key) is not None:
+                raise PermissionDeniedError(
+                    f"{field_path}.{key} is not permitted in tenant agent config"
+                )
+        try:
+            return types.HttpOptions.model_validate(raw_http)
+        except ValidationError as exc:
+            raise DomainError(f"Invalid {field_path}: {exc}") from exc
+    raise DomainError(f"Invalid {field_path}: expected an object/dict")
 
 CALLBACK_SLOT_KEYS: tuple[str, ...] = (
     "before_agent_callback",
@@ -576,6 +619,17 @@ class AgentNodeSpec(BaseModel):
             validated.append(item)
         return validated
 
+    @model_validator(mode="after")
+    def _validate_parallel_worker_settings(self) -> "AgentNodeSpec":
+        if self.max_parallel_workers is not None:
+            if not self.parallel_worker:
+                raise ValueError(
+                    "max_parallel_workers can only be set when parallel_worker is True."
+                )
+            if self.max_parallel_workers < 1 or self.max_parallel_workers > 32:
+                raise ValueError("max_parallel_workers must be between 1 and 32.")
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def _reject_typo_keys_and_validate_containers(cls, data: Any) -> Any:
@@ -711,6 +765,7 @@ def validate_agent_config_payload(
     enabled_tools: Optional[Sequence[Any]] = None,
     mcp_servers: Optional[Sequence[Any]] = None,
     skills: Optional[Sequence[Any]] = None,
+    plugins: Optional[Sequence[Any]] = None,
     slug: str = "agent",
     template_type: Optional[str] = None,
     model_provider: Optional[str] = None,
@@ -721,6 +776,35 @@ def validate_agent_config_payload(
     if "registered_tool_ids" in cfg and "registered_tool_slugs" not in cfg:
         raise DomainError(
             "Unknown agent config key 'registered_tool_ids'; did you mean 'registered_tool_slugs'?"
+        )
+    run_cfg = cfg.get("run_config")
+    if isinstance(run_cfg, dict) and run_cfg.get("http_options") is not None:
+        validate_tenant_http_options(
+            run_cfg["http_options"],
+            field_path="run_config.http_options",
+        )
+    ctx_cache_cfg = cfg.get("context_cache")
+    if isinstance(ctx_cache_cfg, dict) and ctx_cache_cfg.get("create_http_options") is not None:
+        validate_tenant_http_options(
+            ctx_cache_cfg["create_http_options"],
+            field_path="context_cache.create_http_options",
+        )
+    from saas_agent.agent_runtime.plugins import validate_tenant_plugin_specs
+    from saas_agent.config import get_settings
+
+    settings = get_settings()
+    allow_unsafe_host_plugins = bool(
+        not settings.is_production and settings.allow_local_environment
+    )
+    if plugins is not None:
+        validate_tenant_plugin_specs(
+            plugins,
+            allow_unsafe_host_plugins=allow_unsafe_host_plugins,
+        )
+    if isinstance(cfg.get("plugins"), list):
+        validate_tenant_plugin_specs(
+            cfg["plugins"],
+            allow_unsafe_host_plugins=allow_unsafe_host_plugins,
         )
     if enabled_tools is not None:
         _validate_enabled_tools_no_environment_aliases(
@@ -820,6 +904,7 @@ def tree_has_ephemeral_resources(agent_model: AgentModel) -> bool:
             node_cfg.get("environments")
             or node_cfg.get("skill_environment")
             or node_cfg.get("toolbox_servers")
+            or node_cfg.get("skill_registry")
         ):
             return True
     return False
@@ -878,6 +963,10 @@ def collect_agent_provider_targets(
                 )
 
     _add(agent_model.model_provider, agent_model.model_name)
+    if (agent_model.template_type or "").strip().lower() == "managed_agent" and (
+        agent_model.model_provider or ""
+    ).strip().lower() != "gemini":
+        _add("gemini", None)
     root_cfg = agent_model.config or {}
     for node_cfg in _walk_spec_dicts(root_cfg):
         np = node_cfg.get("model_provider")
@@ -885,6 +974,8 @@ def collect_agent_provider_targets(
         eff_prov = str(np) if np else agent_model.model_provider
         if np:
             _add(str(np), str(nm) if nm else None)
+        elif nm:
+            _add(eff_prov, str(nm))
         for fb in node_cfg.get("fallback_models") or ():
             if isinstance(fb, str) and fb.strip():
                 _add(eff_prov, fb.strip())
@@ -898,15 +989,14 @@ def collect_agent_provider_targets(
             fallback_provider=eff_prov,
         )
         mc_cfg = node_cfg.get("model_consult")
-        if isinstance(mc_cfg, dict) and (
-            mc_cfg.get("model_provider") or mc_cfg.get("advisor_model_provider")
-        ):
-            _add(
-                str(mc_cfg.get("model_provider") or mc_cfg.get("advisor_model_provider")),
-                str(mc_cfg.get("model") or mc_cfg.get("model_name"))
-                if (mc_cfg.get("model") or mc_cfg.get("model_name"))
-                else None,
-            )
+        if isinstance(mc_cfg, dict):
+            mc_explicit_prov = mc_cfg.get("model_provider") or mc_cfg.get("advisor_model_provider")
+            mc_model = mc_cfg.get("model") or mc_cfg.get("model_name")
+            mc_model_str = str(mc_model).strip() if isinstance(mc_model, str) and mc_model.strip() else None
+            if mc_explicit_prov:
+                _add(str(mc_explicit_prov), mc_model_str)
+            elif mc_model_str:
+                _add(eff_prov, mc_model_str)
         live_cfg = node_cfg.get("live")
         if isinstance(live_cfg, dict) and str(live_cfg.get("mode") or "").strip().lower() == "cascade":
             for stage_key in ("stt", "tts"):

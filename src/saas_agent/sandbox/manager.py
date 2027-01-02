@@ -335,6 +335,8 @@ class SandboxManager:
                             )
                         if e2b_key:
                             reuse_spec["api_key"] = e2b_key
+                    elif existing.backend_type == "opensandbox" and existing.external_sandbox_id:
+                        reuse_spec["sandbox_id"] = existing.external_sandbox_id
                     adapter = create_sandbox_backend(
                         existing.backend_type,
                         app_id=str(app_id),
@@ -687,6 +689,47 @@ class SandboxManager:
             )
             return updated
 
+    async def _destroy_remote_sandbox_by_row(self, row: SandboxModel) -> None:
+        """Best-effort remote teardown when closing or reaping a sandbox owned by another worker."""
+        if not row.external_sandbox_id:
+            return
+        if row.backend_type == "e2b":
+            async with self._db.session(app_id=row.app_id) as db_session:
+                api_key, _ = await self._resolve_e2b_api_key(db_session, app_id=row.app_id)
+            if api_key:
+                with suppress(Exception):
+                    from e2b import AsyncSandbox
+
+                    sbx = await AsyncSandbox.connect(
+                        row.external_sandbox_id, api_key=api_key
+                    )
+                    await sbx.kill()
+        elif row.backend_type == "opensandbox":
+            with suppress(Exception):
+                from google.adk.integrations.opensandbox._opensandbox_environment import (
+                    OpenSandboxEnvironment,
+                )
+
+                env = OpenSandboxEnvironment(sandbox_id=row.external_sandbox_id)
+                await env.initialize()
+                env._owns_sandbox = True
+                await env.close()
+        elif row.backend_type == "daytona":
+            with suppress(Exception):
+                from daytona import AsyncDaytona, DaytonaConfig
+
+                snap = row.policy_snapshot if isinstance(row.policy_snapshot, dict) else {}
+                api_key = snap.get("api_key")
+                api_url = snap.get("api_url")
+                cfg = DaytonaConfig(api_key=api_key, api_url=api_url) if (api_key or api_url) else None
+                client = AsyncDaytona(cfg) if cfg is not None else AsyncDaytona()
+                try:
+                    sbx = await client.get(row.external_sandbox_id)
+                    await sbx.delete()
+                finally:
+                    with suppress(Exception):
+                        await client.close()
+
     async def close_sandbox(
         self,
         *,
@@ -708,18 +751,8 @@ class SandboxManager:
         if adapter is not None:
             with suppress(Exception):
                 await adapter.destroy()
-        elif row.backend_type == "e2b" and row.external_sandbox_id:
-            # Best-effort remote kill when closing from a worker that did not create the sandbox.
-            async with self._db.session(app_id=app_id) as db_session:
-                api_key, _ = await self._resolve_e2b_api_key(db_session, app_id=app_id)
-            if api_key:
-                with suppress(Exception):
-                    from e2b import AsyncSandbox
-
-                    sbx = await AsyncSandbox.connect(
-                        row.external_sandbox_id, api_key=api_key
-                    )
-                    await sbx.kill()
+        elif row.external_sandbox_id:
+            await self._destroy_remote_sandbox_by_row(row)
 
         now = utcnow()
         async with self._db.session(app_id=app_id) as db_session:
@@ -837,17 +870,8 @@ class SandboxManager:
             if adapter is not None:
                 with suppress(Exception):
                     await adapter.destroy()
-            elif row.backend_type == "e2b" and row.external_sandbox_id:
-                async with self._db.session(app_id=row.app_id) as db_session:
-                    e2b_key, _ = await self._resolve_e2b_api_key(db_session, app_id=row.app_id)
-                if e2b_key:
-                    with suppress(Exception):
-                        from e2b import AsyncSandbox
-
-                        sbx = await AsyncSandbox.connect(
-                            row.external_sandbox_id, api_key=e2b_key
-                        )
-                        await sbx.kill()
+            elif row.external_sandbox_id:
+                await self._destroy_remote_sandbox_by_row(row)
 
             async with self._db.session(app_id=row.app_id) as db_session:
                 repo = SandboxRepository(db_session)

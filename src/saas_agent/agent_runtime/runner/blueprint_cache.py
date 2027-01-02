@@ -14,7 +14,10 @@ from typing import Any, Optional
 from google.adk.workflow import BaseNode
 
 from saas_agent.agent_runtime.mcp_skills import _PooledMcpToolset
-from saas_agent.agent_runtime.runner.tree_utils import collect_pooled_mcp_toolsets
+from saas_agent.agent_runtime.runner.tree_utils import (
+    collect_node_external_resources,
+    collect_pooled_mcp_toolsets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,26 +49,33 @@ class _BlueprintCacheMixin:
 
     def _queue_evicted_blueprint(self, evicted: BaseNode) -> None:
         pooled = self._collect_pooled_mcp_toolsets(evicted)
-        if not pooled:
+        external = collect_node_external_resources(evicted)
+        if not pooled and not external:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             self._evicted_toolsets.extend(pooled)
+            self._evicted_toolsets.extend(external)
             return
 
-        async def _close_batch(items: list[_PooledMcpToolset]) -> None:
-            for ts in items:
+        async def _close_batch(items: list[Any]) -> None:
+            for item in items:
+                close_fn = getattr(item, "force_close", None) or getattr(item, "cleanup", None) or getattr(item, "close", None)
+                if not callable(close_fn):
+                    continue
                 try:
-                    await ts.force_close()
+                    out = close_fn()
+                    if hasattr(out, "__await__"):
+                        await out
                 except Exception:
                     logger.warning(
-                        "Failed closing evicted _PooledMcpToolset %s",
-                        getattr(ts, "tool_name_prefix", None) or type(ts).__name__,
+                        "Failed closing evicted resource %s",
+                        getattr(item, "tool_name_prefix", None) or type(item).__name__,
                         exc_info=True,
                     )
 
-        task = loop.create_task(_close_batch(pooled))
+        task = loop.create_task(_close_batch([*pooled, *external]))
         self._pending_eviction_tasks.add(task)
         task.add_done_callback(self._pending_eviction_tasks.discard)
 
@@ -194,25 +204,32 @@ class _BlueprintCacheMixin:
             for res in results:
                 if isinstance(res, Exception):
                     logger.warning("Pending MCP eviction task failed", exc_info=res)
-        to_close: list[_PooledMcpToolset] = list(self._evicted_toolsets)
+        to_close: list[Any] = list(self._evicted_toolsets)
         self._evicted_toolsets.clear()
         for entry in list(self._blueprint_cache.values()):
             entry.retired = True
             to_close.extend(self._collect_pooled_mcp_toolsets(entry.root_node))
+            to_close.extend(collect_node_external_resources(entry.root_node))
         self._blueprint_cache.clear()
         for retired_entry in list(self._retired_entries):
             to_close.extend(self._collect_pooled_mcp_toolsets(retired_entry.root_node))
+            to_close.extend(collect_node_external_resources(retired_entry.root_node))
         self._retired_entries.clear()
         self._entry_by_node_id.clear()
         seen: set[int] = set()
-        for ts in to_close:
-            if id(ts) in seen:
+        for item in to_close:
+            if id(item) in seen:
                 continue
-            seen.add(id(ts))
+            seen.add(id(item))
+            close_fn = getattr(item, "force_close", None) or getattr(item, "cleanup", None) or getattr(item, "close", None)
+            if not callable(close_fn):
+                continue
             try:
-                await ts.force_close()
+                out = close_fn()
+                if hasattr(out, "__await__"):
+                    await out
             except Exception:
                 logger.warning(
-                    "Failed closing _PooledMcpToolset during adapter shutdown",
+                    "Failed closing pooled/external resource during adapter shutdown",
                     exc_info=True,
                 )

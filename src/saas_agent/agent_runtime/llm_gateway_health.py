@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
+import sys
 import time
 from typing import Any, Optional
 
@@ -191,6 +192,13 @@ def classify_llm_gateway_error(exc: BaseException) -> tuple[bool, bool]:
         return False, False
 
     if isinstance(exc, (PermissionDeniedError, ResourceNotFoundError, AuthenticationError)):
+        return False, False
+
+    litellm_mod = sys.modules.get("litellm")
+    litellm_excs = getattr(litellm_mod, "exceptions", None) if litellm_mod is not None else None
+    resp_val_err = getattr(litellm_excs, "APIResponseValidationError", None) if litellm_excs is not None else None
+    if isinstance(resp_val_err, type) and isinstance(exc, resp_val_err):
+        # LiteLLM hard-codes status_code=500 after a real response arrived; do not retry/double-bill.
         return False, False
 
     body = getattr(exc, "body", None)

@@ -41,7 +41,7 @@
 - **协议版本或路径非法**：立即抛出 `DomainError` / `PermissionDeniedError`，不静默降级。
 - **客户端能力协商不匹配**：记录 Warning 并回退到 Agent 默认已配置的 Catalog，保证 Run 正常完成。
 - **`tool` 模式生成失败**：经 `ag_ui_a2ui_toolkit`（0.9）或 `ag_ui_adk.a2ui_protocol`（1.0）执行有界重试（默认 `max_attempts=3`）；耗尽后返回结构化 `a2ui_recovery_exhausted`（或超时 `a2ui_total_timeout`）降级包络而不破坏 Run 终态。
-- **`tool` 模式子调用上游 LLM/流式异常**：`SaasA2UISubAgentTool.run_async`（含 `direct_json` 与 `express`）捕获非 `asyncio.CancelledError` 的 LLM/网络异常：瞬态上游错误（如流中途 `openai.APIError: The service is temporarily unavailable`、`429`/`5xx`/传输断流）在 `max_attempts` 与剩余预算内退避重试且不注入伪校验反馈；耗尽或非瞬态错误返回 `degraded_to_text=true`、`code="a2ui_llm_error"`，不再拖垮主对话 Run。`render_a2ui` 的 `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` 仅在子调用成功产出参数后使用每轮独立 `tool_call_id` 成对发射，确保失败或超时时无未闭合工具事件。
+- **`tool` 模式子调用上游 LLM/流式异常**：`SaasA2UISubAgentTool.run_async`（含 `direct_json` 与 `express`）捕获非 `asyncio.CancelledError` 的 LLM/网络异常：瞬态上游错误（如流中途 `openai.APIError: The service is temporarily unavailable`、`429`/`5xx`/传输断流）在 `max_attempts` 与剩余预算内退避重试且不注入伪校验反馈；耗尽或非瞬态错误返回 `degraded_to_text=true`、`code="a2ui_llm_error"`，不再拖垮主对话 Run。`render_a2ui` 的 `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` 仅在校验/修复**通过后**使用稳定 `tool_call_id` 发射最终合法参数；`A2uiStreamBridge.maybe_emit_from_event` 直接丢弃未通过校验的 `a2ui_operations`；当 Agent 显式设置 `a2ui.enabled=false` 时忽略客户端 `forwarded_props.injectA2UITool`，启用时继承配置预算上限。
 
 ## 验证命令与测试覆盖
 

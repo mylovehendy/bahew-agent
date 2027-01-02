@@ -25,6 +25,8 @@ from ag_ui.core import (
 from ag_ui_adk import EventTranslator
 from pydantic_core import to_jsonable_python
 
+from saas_agent.event_engine.sanitizer import is_always_internal_state_key
+
 _FALLBACK_CREDENTIAL_SECRET_KEYS = frozenset(
     {
         "password",
@@ -606,8 +608,8 @@ def _extract_adk_supplemental_agui_events(
                     )
                 )
 
-    # 5. ADK 2.0 Workflow node output (`Event.output` & `Event.node_info`) when no message content is present
-    if not is_partial and content is None:
+    # 5. ADK 2.0 Workflow node output (`Event.output` & `Event.node_info`), including terminal LlmAgent outputs carrying content
+    if not is_partial:
         wf_output = getattr(adk_event, "output", None)
         if wf_output is not None:
             node_info = getattr(adk_event, "node_info", None)
@@ -1043,18 +1045,8 @@ def extract_ui_widget_events(adk_event: Any) -> list[CustomEvent]:
 
 
 def is_internal_state_key(key: str) -> bool:
-    return key.startswith(
-        (
-            "_ag_ui_processed_message:",
-            "_ag_ui_processed_ids",
-            "_ag_ui_lro_id_remap",
-            "_ag_ui_open_interrupts",
-            "_ag_ui_context",
-            "temp:",
-            "ui:register:",
-            "ui:emitted:",
-        )
-    )
+    """Return True for unconditionally internal state keys (leaves `user:` to sanitizer allowlist)."""
+    return is_always_internal_state_key(key)
 
 
 def build_state_delta_event(state_delta: dict[str, Any]) -> Optional[StateDeltaEvent]:
@@ -1210,26 +1202,17 @@ def collect_lro_tool_names(root_agent: Any) -> set[str]:
     """Recursively collect names of LongRunningFunctionTool / is_long_running tools."""
     from google.adk.tools.long_running_tool import LongRunningFunctionTool
 
+    from saas_agent.agent_runtime.runner.tree_utils import iter_agent_tree_nodes
+
     names: set[str] = set()
-    stack = [root_agent]
-    seen: set[int] = set()
-    while stack:
-        agent = stack.pop()
-        if id(agent) in seen:
-            continue
-        seen.add(id(agent))
-        for tool in getattr(agent, "tools", None) or ():
+    for node in iter_agent_tree_nodes(root_agent):
+        for tool in getattr(node, "tools", None) or ():
             t_name = getattr(tool, "name", None)
             if t_name and (
                 isinstance(tool, LongRunningFunctionTool)
                 or getattr(tool, "is_long_running", False)
             ):
                 names.add(str(t_name))
-            sub_from_tool = getattr(tool, "agent", None)
-            if sub_from_tool is not None:
-                stack.append(sub_from_tool)
-        for sub_agent in getattr(agent, "sub_agents", None) or ():
-            stack.append(sub_agent)
     return names
 
 

@@ -18,6 +18,7 @@ import logging
 import math
 import re
 from typing import Any, Optional
+import unicodedata
 import uuid
 
 from google.adk.events import get_active_events
@@ -129,25 +130,28 @@ def normalize_memory_topics(raw_topics: Any) -> list[tuple[str, str]]:
 
 
 def compute_content_hash(content: str) -> str:
-    """Compute canonical SHA-256 hash of normalized memory content for deduplication."""
-    normalized = " ".join(content.strip().lower().split())
+    """Compute canonical SHA-256 hash of NFC-normalized memory content for deduplication."""
+    normalized = " ".join(unicodedata.normalize("NFC", content).strip().lower().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def tokenize_hybrid_terms(text_val: str) -> set[str]:
-    """Tokenize text into lowercase alphanumeric words plus CJK bigrams (with unigram fallback for single chars)."""
-    cleaned = text_val.lower().strip()
+    """Tokenize NFC-normalized text into Unicode words plus CJK/Japanese bigrams (unigram fallback)."""
+    cleaned = unicodedata.normalize("NFC", text_val).lower().strip()
     if not cleaned:
         return set()
     tokens: set[str] = set()
-    for seg in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", cleaned):
-        if seg.isascii():
+    for seg in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]+|[^\W]+", cleaned):
+        first_cp = ord(seg[0])
+        is_cjk_kana = (0x4E00 <= first_cp <= 0x9FFF) or (0x3040 <= first_cp <= 0x30FF)
+        if is_cjk_kana:
+            if len(seg) == 1:
+                tokens.add(seg)
+            else:
+                for i in range(len(seg) - 1):
+                    tokens.add(seg[i : i + 2])
+        elif seg.strip("_"):
             tokens.add(seg)
-        elif len(seg) == 1:
-            tokens.add(seg)
-        else:
-            for i in range(len(seg) - 1):
-                tokens.add(seg[i : i + 2])
     return tokens
 
 
@@ -160,11 +164,15 @@ def compute_semantic_embedding(text: str, dim: int = _EMBED_DIM) -> list[float]:
     external embeddings when configured.
     """
     vec = [0.0] * dim
-    cleaned = text.lower().strip()
+    cleaned = unicodedata.normalize("NFC", text).lower().strip()
     if not cleaned:
         return vec
 
-    tokens = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", cleaned)
+    tokens = [
+        t
+        for t in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]|[^\W]+", cleaned)
+        if t.strip("_")
+    ]
     # Include unigrams, bigrams, and character trigrams for semantic & multilingual recall
     features: list[tuple[str, float]] = [(t, 1.5) for t in tokens]
     for i in range(len(tokens) - 1):
@@ -1710,6 +1718,52 @@ class PostgresMemoryService(BaseMemoryService):
             )
             return (res.rowcount or 0) > 0
 
+    async def purge_rewound_session_memories(
+        self,
+        *,
+        app_id: uuid.UUID,
+        user_id: uuid.UUID,
+        source_session_id: str,
+        rewound_invocation_ids: set[str],
+        rewind_cutoff_timestamp: Optional[float] = None,
+    ) -> int:
+        """Delete session-derived memories produced by rewound invocations."""
+        if not rewound_invocation_ids and rewind_cutoff_timestamp is None:
+            return 0
+        async with self._db.session(app_id=app_id) as db_session:
+            rows = (
+                await db_session.scalars(
+                    select(MemoryRecordModel).where(
+                        MemoryRecordModel.app_id == app_id,
+                        MemoryRecordModel.user_id == user_id,
+                        MemoryRecordModel.source_session_id == source_session_id,
+                    )
+                )
+            ).all()
+            to_delete: list[uuid.UUID] = []
+            for row in rows:
+                meta = row.metadata_json if isinstance(row.metadata_json, dict) else {}
+                src_invs = meta.get("source_invocation_ids")
+                if isinstance(src_invs, list) and src_invs:
+                    if any(str(inv) in rewound_invocation_ids for inv in src_invs):
+                        to_delete.append(row.id)
+                elif (
+                    rewind_cutoff_timestamp is not None
+                    and row.created_at is not None
+                    and row.created_at.timestamp() >= rewind_cutoff_timestamp
+                ):
+                    to_delete.append(row.id)
+            if not to_delete:
+                return 0
+            res = await db_session.execute(
+                delete(MemoryRecordModel).where(
+                    MemoryRecordModel.app_id == app_id,
+                    MemoryRecordModel.user_id == user_id,
+                    MemoryRecordModel.id.in_(to_delete),
+                )
+            )
+            return int(res.rowcount or 0)
+
     async def _llm_reconcile_memories(
         self,
         *,
@@ -1847,6 +1901,26 @@ class PostgresMemoryService(BaseMemoryService):
     # ------------------------------------------------------------------
     # ADK BaseMemoryService Standard Interface Implementation
     # ------------------------------------------------------------------
+    @staticmethod
+    def _event_provenance_metadata(events: Sequence[ADKEvent]) -> dict[str, Any]:
+        inv_ids: list[str] = []
+        seen: set[str] = set()
+        max_ts = 0.0
+        for ev in events:
+            inv_id = getattr(ev, "invocation_id", None)
+            if isinstance(inv_id, str) and inv_id and inv_id not in seen:
+                seen.add(inv_id)
+                inv_ids.append(inv_id)
+            ts = getattr(ev, "timestamp", None)
+            if isinstance(ts, (int, float)) and ts > max_ts:
+                max_ts = float(ts)
+        meta: dict[str, Any] = {}
+        if inv_ids:
+            meta["source_invocation_ids"] = inv_ids
+        if max_ts > 0.0:
+            meta["source_max_timestamp"] = max_ts
+        return meta
+
     async def add_session_to_memory(self, session: ADKSession) -> None:
         app_id, user_id, agent_id = parse_adk_scope(
             session.app_name, session.user_id
@@ -1859,13 +1933,18 @@ class PostgresMemoryService(BaseMemoryService):
         )
         if not categorized:
             return
+        prov_meta = self._event_provenance_metadata(live_events)
         inserted = await self.upsert_user_memories_batch(
             app_id=app_id,
             user_id=user_id,
             agent_id=agent_id,
             source_session_id=session.id,
             items=[
-                {"content": fact, "category": cat or "session_extract"}
+                {
+                    "content": fact,
+                    "category": cat or "session_extract",
+                    "metadata_json": dict(prov_meta),
+                }
                 for fact, cat in categorized
             ],
         )
@@ -1895,7 +1974,7 @@ class PostgresMemoryService(BaseMemoryService):
         )
         if not categorized:
             return
-        meta = dict(custom_metadata) if custom_metadata else {}
+        meta = {**self._event_provenance_metadata(live_events), **(dict(custom_metadata) if custom_metadata else {})}
         inserted = await self.upsert_user_memories_batch(
             app_id=app_id,
             user_id=parsed_uid,
@@ -1905,7 +1984,7 @@ class PostgresMemoryService(BaseMemoryService):
                 {
                     "content": fact,
                     "category": cat or "event_delta",
-                    "metadata_json": meta,
+                    "metadata_json": dict(meta),
                 }
                 for fact, cat in categorized
             ],
@@ -2232,13 +2311,17 @@ class PostgresMemoryService(BaseMemoryService):
         target_llm = llm
         if target_llm is None:
             try:
-                provider_name, model_name, api_key, api_base = await resolve_app_default_model(
-                    db_manager=self._db,
-                    credential_vault=self._vault,
-                    app_id=app_id,
-                    settings=self._settings,
-                )
+                async with self._db.session(app_id=app_id) as db_session:
+                    provider_name, model_name = await resolve_app_default_model(
+                        db_session,
+                        app_id=app_id,
+                        settings=self._settings,
+                    )
                 if provider_name and provider_name.lower() != "mock":
+                    api_key, api_base = await self._resolve_byok_credentials(
+                        app_id=app_id,
+                        provider=provider_name,
+                    )
                     target_llm = resolve_adk_model(
                         model_provider=provider_name,
                         model_name=model_name,

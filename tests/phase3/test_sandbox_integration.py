@@ -166,14 +166,24 @@ async def test_sandbox_file_crud_python_multi_turn_and_agui_events(
 
     async def _scripted_llm(self, llm_request, stream=False):
         del stream
+        from google.adk.models.llm_request import _is_transient_user_content
+
         contents = getattr(llm_request, "contents", None) or []
         last_user_text = ""
         tool_results: list[tuple[str, dict[str, Any]]] = []
         for content in contents:
             role = getattr(content, "role", None)
+            is_transient = _is_transient_user_content(llm_request, content)
             for part in getattr(content, "parts", None) or []:
                 txt = getattr(part, "text", None)
-                if role == "user" and txt:
+                if (
+                    role == "user"
+                    and txt
+                    and not is_transient
+                    and not txt.startswith(
+                        "The following content is from your previous conversations"
+                    )
+                ):
                     last_user_text = txt
                 fr = getattr(part, "function_response", None)
                 if fr is not None:
@@ -267,8 +277,11 @@ async def test_sandbox_file_crud_python_multi_turn_and_agui_events(
         # Turn 2 script: Verify calc.py from Turn 1 still exists and executes in SAME sandbox
         if "TURN2_REUSE" in last_user_text:
             exec_resps = [r for n, r in tool_results if n == "Execute"]
-            # Check only tool responses from current turn by checking last content
-            last_parts = getattr(contents[-1], "parts", None) or []
+            # Check only tool responses from current turn, skipping trailing transient memory content
+            non_transient = [
+                c for c in contents if not _is_transient_user_content(llm_request, c)
+            ]
+            last_parts = getattr(non_transient[-1], "parts", None) or [] if non_transient else []
             has_fr_last = any(getattr(p, "function_response", None) is not None for p in last_parts)
             if not has_fr_last:
                 yield LlmResponse(

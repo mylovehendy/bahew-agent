@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from ag_ui_adk.a2ui_tool import GENERATE_A2UI_TOOL_NAME
 from google.adk.agents import BaseAgent, LlmAgent, ManagedAgent
+from google.adk.tools._node_tool import NodeTool
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.workflow import BaseNode, JoinNode, START, Workflow
 from google.genai import types
@@ -25,8 +26,10 @@ from saas_agent.agent_runtime.builtin_tools import (
 from saas_agent.agent_runtime.callbacks import resolve_agent_callbacks
 from saas_agent.agent_runtime.graph_workflow import (
     _parse_retry_config,
+    build_classifier_node,
     build_declarative_graph_workflow,
     build_loop_workflow,
+    resolve_pydantic_model_schema,
 )
 from saas_agent.agent_runtime.runner import resolve_adk_model_compat
 from saas_agent.agent_runtime.runner.blueprint_cache import _BlueprintCacheEntry
@@ -55,6 +58,9 @@ class _AgentTreeBuilderMixin:
         agent_cfg: dict[str, Any],
         api_key: Optional[str],
         api_base: Optional[str],
+        provider_credentials: Optional[
+            dict[tuple[str, Optional[str]], tuple[Optional[str], Optional[str]]]
+        ] = None,
         extra_tools: Optional[list[Any]],
     ) -> ManagedAgent:
         managed_id = str(
@@ -82,10 +88,45 @@ class _AgentTreeBuilderMixin:
             managed_kwargs["agent_config"] = agent_cfg["agent_config"]
         if agent_cfg.get("mode") == "single_turn":
             managed_kwargs["mode"] = "single_turn"
-        effective_managed_key = api_key or self._settings.google_api_key or None
-        effective_managed_base = api_base or (
+        retry_cfg = _parse_retry_config(agent_cfg.get("retry_config"))
+        if retry_cfg is not None:
+            managed_kwargs["retry_config"] = retry_cfg
+        if agent_cfg.get("timeout") is not None:
+            timeout_val = float(agent_cfg["timeout"])
+            if timeout_val <= 0:
+                raise DomainError("ManagedAgent config.timeout must be > 0")
+            managed_kwargs["timeout"] = timeout_val
+        if agent_cfg.get("rerun_on_resume") is not None:
+            managed_kwargs["rerun_on_resume"] = bool(agent_cfg["rerun_on_resume"])
+        if agent_cfg.get("wait_for_output") is not None:
+            managed_kwargs["wait_for_output"] = bool(agent_cfg["wait_for_output"])
+        for schema_field, suffix in (
+            ("input_schema", "Input"),
+            ("output_schema", "Output"),
+            ("state_schema", "State"),
+        ):
+            if agent_cfg.get(schema_field) is not None:
+                managed_kwargs[schema_field] = resolve_pydantic_model_schema(
+                    agent_cfg[schema_field], f"{safe_name}_{suffix}"
+                )
+
+        resolve_creds = getattr(self, "_resolve_node_credentials", None)
+        if callable(resolve_creds):
+            resolved_key, resolved_base = resolve_creds(
+                node_provider="gemini",
+                node_model_name=managed_id,
+                root_provider=agent_model.model_provider,
+                root_api_key=api_key,
+                root_api_base=api_base,
+                provider_credentials=provider_credentials,
+                node_cfg=agent_cfg,
+            )
+        else:
+            resolved_key, resolved_base = api_key, api_base
+        effective_managed_key = resolved_key or self._settings.google_api_key or None
+        effective_managed_base = resolved_base or (
             None
-            if api_key
+            if resolved_key
             else (self._settings.google_api_base or "").strip().rstrip("/") or None
         )
         if effective_managed_key or effective_managed_base:
@@ -94,6 +135,7 @@ class _AgentTreeBuilderMixin:
             client_kwargs: dict[str, Any] = {}
             if effective_managed_key:
                 client_kwargs["api_key"] = effective_managed_key
+                client_kwargs["vertexai"] = False
             http_opts: dict[str, Any] = {"api_version": "v1beta"}
             if effective_managed_base:
                 http_opts["base_url"] = effective_managed_base
@@ -435,6 +477,7 @@ class _AgentTreeBuilderMixin:
                 agent_cfg=agent_cfg,
                 api_key=api_key,
                 api_base=api_base,
+                provider_credentials=provider_credentials,
                 extra_tools=extra_tools,
             )
 
@@ -451,6 +494,76 @@ class _AgentTreeBuilderMixin:
             model_provider=agent_model.model_provider,
             model_name=agent_model.model_name,
         )
+
+        wf_allow_private = bool(
+            self._settings.allow_private_mcp_urls or not self._settings.is_production
+        )
+
+        def _build_workflow_classifier_node(node_spec: dict[str, Any]) -> BaseNode:
+            node_name = str(node_spec.get("name") or "classifier")
+            node_provider = str(node_spec.get("model_provider") or agent_model.model_provider)
+            if node_spec.get("model_name"):
+                node_model_name = str(node_spec["model_name"])
+            elif node_provider == agent_model.model_provider:
+                node_model_name = str(agent_model.model_name)
+            elif node_provider == self._settings.default_model_provider:
+                node_model_name = str(self._settings.default_model_name)
+            else:
+                raise DomainError(
+                    f"Classifier node '{node_name}' switches model_provider to '{node_provider}' "
+                    "without specifying 'model_name'"
+                )
+            node_api_key, node_api_base = self._resolve_node_credentials(
+                node_provider=node_provider,
+                node_model_name=node_model_name,
+                root_provider=agent_model.model_provider,
+                root_api_key=api_key,
+                root_api_base=api_base,
+                provider_credentials=provider_credentials,
+                node_cfg=node_spec,
+            )
+            node_model = resolve_adk_model_compat(
+                model_provider=node_provider,
+                model_name=node_model_name,
+                api_key=node_api_key,
+                api_base=node_api_base,
+                fallback_models=node_spec.get("fallback_models"),
+                fallback_retriable_status_codes=node_spec.get("fallback_retriable_status_codes"),
+                model_config=node_spec.get("model_config"),
+                provider_credentials=provider_credentials,
+                settings=self._settings,
+            )
+            clf_gen_cfg = None
+            raw_gc = node_spec.get("generate_content_config")
+            if isinstance(raw_gc, dict) or node_spec.get("temperature") is not None:
+                cleaned_cfg: dict[str, Any] = dict(node_spec)
+                if isinstance(raw_gc, dict):
+                    gc_copy = {
+                        k: v
+                        for k, v in raw_gc.items()
+                        if k not in ("system_instruction", "response_schema")
+                    }
+                    cleaned_cfg["generate_content_config"] = gc_copy
+                clf_gen_cfg = self._build_generate_content_config(
+                    None,
+                    cleaned_cfg,
+                    model_provider=node_provider,
+                    model_name=node_model_name,
+                )
+            retry_cfg = _parse_retry_config(node_spec.get("retry_config"))
+            timeout = (
+                float(node_spec["timeout"])
+                if node_spec.get("timeout") is not None
+                else None
+            )
+            return build_classifier_node(
+                node_name,
+                node_spec,
+                model=node_model,
+                retry_config=retry_cfg,
+                timeout=timeout,
+                generate_content_config=clf_gen_cfg,
+            )
 
         def _resolve_workflow_tool_node(node_spec: dict[str, Any]) -> Any:
             t_name = str(node_spec.get("tool") or node_spec.get("tool_name") or "").strip()
@@ -549,6 +662,10 @@ class _AgentTreeBuilderMixin:
                 spec_obj,
                 app_id=getattr(agent_model, "app_id", None),
                 node_provider=node_provider,
+                node_model_name=node_model_name,
+                node_api_key=node_api_key,
+                node_api_base=node_api_base,
+                provider_credentials=provider_credentials,
                 allow_agui_toolset=allow_agui_toolset,
                 include_agui_toolset=include_agui_toolset,
                 pooled_mcp=pooled_mcp,
@@ -604,6 +721,27 @@ class _AgentTreeBuilderMixin:
                     and child_raw.get("kind") == "workflow"
                     and isinstance(child_raw.get("workflow"), dict)
                 ):
+                    continue
+                if isinstance(child_raw.get("workflow"), dict):
+                    wf_name = str(child_raw["name"])
+                    built_wf = build_declarative_graph_workflow(
+                        workflow_name=wf_name,
+                        workflow_spec=child_raw["workflow"],
+                        llm_node_builder=_build_workflow_llm_node,
+                        a2a_node_builder=self._build_remote_a2a_agent,
+                        tool_resolver=_resolve_workflow_tool_node,
+                        classifier_node_builder=_build_workflow_classifier_node,
+                        allow_private_urls=wf_allow_private,
+                    )
+                    node_tools.append(
+                        NodeTool(
+                            node=built_wf,
+                            name=wf_name,
+                            description=str(
+                                child_raw.get("description") or f"Executes workflow {wf_name}"
+                            ),
+                        )
+                    )
                     continue
                 child_use_as_tool = bool(child_raw.get("use_as_tool"))
                 built_child = _build_llm_node(
@@ -688,6 +826,8 @@ class _AgentTreeBuilderMixin:
                             llm_node_builder=_build_workflow_llm_node,
                             a2a_node_builder=self._build_remote_a2a_agent,
                             tool_resolver=_resolve_workflow_tool_node,
+                            classifier_node_builder=_build_workflow_classifier_node,
+                            allow_private_urls=wf_allow_private,
                         )
                     )
                     continue
@@ -717,6 +857,8 @@ class _AgentTreeBuilderMixin:
                 llm_node_builder=_build_workflow_llm_node,
                 a2a_node_builder=self._build_remote_a2a_agent,
                 tool_resolver=_resolve_workflow_tool_node,
+                classifier_node_builder=_build_workflow_classifier_node,
+                allow_private_urls=wf_allow_private,
             )
 
         if template == "sequential_workflow":
@@ -727,6 +869,8 @@ class _AgentTreeBuilderMixin:
                     llm_node_builder=_build_workflow_llm_node,
                     a2a_node_builder=self._build_remote_a2a_agent,
                     tool_resolver=_resolve_workflow_tool_node,
+                    classifier_node_builder=_build_workflow_classifier_node,
+                    allow_private_urls=wf_allow_private,
                 )
             custom_subs = _build_configured_sub_agents(allow_workflow_nodes=True)
             _attach_configured_a2a_agents(custom_subs)
@@ -780,6 +924,8 @@ class _AgentTreeBuilderMixin:
                     llm_node_builder=_build_workflow_llm_node,
                     a2a_node_builder=self._build_remote_a2a_agent,
                     tool_resolver=_resolve_workflow_tool_node,
+                    classifier_node_builder=_build_workflow_classifier_node,
+                    allow_private_urls=wf_allow_private,
                 )
             custom_subs = _build_configured_sub_agents(allow_workflow_nodes=True)
             _attach_configured_a2a_agents(custom_subs)
@@ -832,6 +978,8 @@ class _AgentTreeBuilderMixin:
                     llm_node_builder=_build_workflow_llm_node,
                     a2a_node_builder=self._build_remote_a2a_agent,
                     tool_resolver=_resolve_workflow_tool_node,
+                    classifier_node_builder=_build_workflow_classifier_node,
+                    allow_private_urls=wf_allow_private,
                 )
             custom_subs = _build_configured_sub_agents(allow_workflow_nodes=True)
             _attach_configured_a2a_agents(custom_subs)

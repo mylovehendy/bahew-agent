@@ -32,7 +32,10 @@ from google.adk.telemetry.context import ContentCapturingMode, TelemetryConfig
 from google.genai import types
 from pydantic import ValidationError
 
-from saas_agent.agent_runtime.agent_spec import EventsCompactionSpec
+from saas_agent.agent_runtime.agent_spec import (
+    EventsCompactionSpec,
+    validate_tenant_http_options,
+)
 from saas_agent.agent_runtime.model_router import compute_compaction_token_threshold
 from saas_agent.agent_runtime.plugins import (
     AguiProtocolBridgePlugin,
@@ -41,6 +44,7 @@ from saas_agent.agent_runtime.plugins import (
     SaasLlmEventSummarizer,
     SubagentEventTracker,
     resolve_plugins,
+    validate_tenant_plugin_specs,
 )
 from saas_agent.agent_runtime.runner import resolve_adk_model_compat
 from saas_agent.agent_runtime.runner.tree_utils import _sanitize_adk_agent_name
@@ -58,33 +62,26 @@ from saas_agent.domain.models import AgentModel
 logger = logging.getLogger(__name__)
 
 
+_MAX_TOOL_THREAD_POOL_WORKERS = 8
+
+_CAPTURE_MODE_ALLOWS: dict[str, frozenset[str]] = {
+    "NO_CONTENT": frozenset({"NO_CONTENT"}),
+    "SPAN_ONLY": frozenset({"NO_CONTENT", "SPAN_ONLY"}),
+    "EVENT_ONLY": frozenset({"NO_CONTENT", "EVENT_ONLY"}),
+    "SPAN_AND_EVENT": frozenset({"NO_CONTENT", "SPAN_ONLY", "EVENT_ONLY", "SPAN_AND_EVENT"}),
+}
+
+
 def _tree_has_kb_tool(root_node: Any) -> bool:
     """Return True if any node in the ADK agent/workflow tree attaches `KnowledgeBaseRetrievalTool`."""
-    from google.adk.tools.agent_tool import AgentTool
+    from saas_agent.agent_runtime.runner.tree_utils import iter_agent_tree_nodes
     from saas_agent.memory_engine.knowledge_service import KnowledgeBaseRetrievalTool
 
-    visited: set[int] = set()
-
-    def _visit(node: Any) -> bool:
-        if node is None or id(node) in visited:
-            return False
-        visited.add(id(node))
-        for tool in getattr(node, "tools", None) or ():
-            if isinstance(tool, KnowledgeBaseRetrievalTool):
-                return True
-            if isinstance(tool, AgentTool) and _visit(getattr(tool, "agent", None)):
-                return True
-        for sub in getattr(node, "sub_agents", None) or ():
-            if _visit(sub):
-                return True
-        graph = getattr(node, "graph", None)
-        if graph is not None:
-            for wf_node in getattr(graph, "nodes", None) or ():
-                if _visit(wf_node):
-                    return True
-        return False
-
-    return _visit(root_node)
+    return any(
+        isinstance(tool, KnowledgeBaseRetrievalTool)
+        for node in iter_agent_tree_nodes(root_node)
+        for tool in getattr(node, "tools", None) or ()
+    )
 
 
 class _AppAssemblyMixin:
@@ -211,14 +208,38 @@ class _AppAssemblyMixin:
         run_cfg_raw = agent_cfg.get("run_config")
         run_cfg_dict = dict(run_cfg_raw) if isinstance(run_cfg_raw, dict) else {}
         if isinstance(overrides, dict):
-            run_cfg_dict.update(overrides)
+            for ok, ov in overrides.items():
+                if (
+                    ok == "custom_metadata"
+                    and isinstance(ov, dict)
+                    and isinstance(run_cfg_dict.get("custom_metadata"), dict)
+                ):
+                    run_cfg_dict["custom_metadata"] = {
+                        **run_cfg_dict["custom_metadata"],
+                        **ov,
+                    }
+                else:
+                    run_cfg_dict[ok] = ov
 
-        capture_mode_str = str(
+        platform_capture_str = str(
+            self._settings.otel_capture_content or "NO_CONTENT"
+        ).upper()
+        requested_capture_str = str(
             run_cfg_dict.get("otel_capture_content")
             or agent_cfg.get("otel_capture_content")
-            or self._settings.otel_capture_content
-            or "NO_CONTENT"
+            or platform_capture_str
         ).upper()
+        if self._settings.is_production:
+            allowed_modes = _CAPTURE_MODE_ALLOWS.get(
+                platform_capture_str, frozenset({"NO_CONTENT"})
+            )
+            capture_mode_str = (
+                requested_capture_str
+                if requested_capture_str in allowed_modes
+                else platform_capture_str
+            )
+        else:
+            capture_mode_str = requested_capture_str
         capture_mode = getattr(
             ContentCapturingMode,
             capture_mode_str,
@@ -229,9 +250,12 @@ class _AppAssemblyMixin:
             raw_exp_opt_in = agent_cfg.get("otel_experimental_telemetry")
         if raw_exp_opt_in is None and self._settings.otel_experimental_telemetry:
             raw_exp_opt_in = True
-        experimental_telemetry: Optional[bool] = (
-            bool(raw_exp_opt_in) if raw_exp_opt_in is not None else None
-        )
+        if self._settings.is_production and not self._settings.otel_experimental_telemetry:
+            experimental_telemetry: Optional[bool] = None
+        else:
+            experimental_telemetry = (
+                bool(raw_exp_opt_in) if raw_exp_opt_in is not None else None
+            )
         semconv_raw = (
             run_cfg_dict.get("otel_semconv_stability")
             or agent_cfg.get("otel_semconv_stability")
@@ -242,15 +266,18 @@ class _AppAssemblyMixin:
             if semconv_raw is not None and str(semconv_raw).strip().lower() in ("stable", "experimental")
             else None
         )
-        raw_exp_features = (
-            run_cfg_dict.get("otel_experimental_features")
-            if run_cfg_dict.get("otel_experimental_features") is not None
-            else (
-                agent_cfg.get("otel_experimental_features")
-                if agent_cfg.get("otel_experimental_features") is not None
-                else self._settings.otel_experimental_features
+        if self._settings.is_production and not self._settings.otel_experimental_features:
+            raw_exp_features: Any = None
+        else:
+            raw_exp_features = (
+                run_cfg_dict.get("otel_experimental_features")
+                if run_cfg_dict.get("otel_experimental_features") is not None
+                else (
+                    agent_cfg.get("otel_experimental_features")
+                    if agent_cfg.get("otel_experimental_features") is not None
+                    else self._settings.otel_experimental_features
+                )
             )
-        )
         exp_features = (
             frozenset(str(f).strip() for f in raw_exp_features if str(f).strip())
             if isinstance(raw_exp_features, (list, tuple, set, frozenset)) and raw_exp_features
@@ -291,8 +318,9 @@ class _AppAssemblyMixin:
 
         max_workers = run_cfg_dict.get("tool_thread_pool_max_workers")
         if max_workers is not None:
+            clamped_workers = max(1, min(int(max_workers), _MAX_TOOL_THREAD_POOL_WORKERS))
             kwargs["tool_thread_pool_config"] = ToolThreadPoolConfig(
-                max_workers=int(max_workers)
+                max_workers=clamped_workers
             )
 
         raw_get_sess = run_cfg_dict.get("get_session_config")
@@ -372,9 +400,10 @@ class _AppAssemblyMixin:
             kwargs["speech_config"] = types.SpeechConfig.model_validate(
                 run_cfg_dict["speech_config"]
             )
-        if isinstance(run_cfg_dict.get("http_options"), dict):
-            kwargs["http_options"] = types.HttpOptions.model_validate(
-                run_cfg_dict["http_options"]
+        if run_cfg_dict.get("http_options") is not None:
+            kwargs["http_options"] = validate_tenant_http_options(
+                run_cfg_dict["http_options"],
+                field_path="run_config.http_options",
             )
         if "input_audio_transcription" in run_cfg_dict:
             raw_in_trans = run_cfg_dict["input_audio_transcription"]
@@ -464,10 +493,11 @@ class _AppAssemblyMixin:
             if raw.get(key) is not None:
                 kwargs[key] = int(raw[key])
         raw_http = raw.get("create_http_options")
-        if isinstance(raw_http, types.HttpOptions):
-            kwargs["create_http_options"] = raw_http
-        elif isinstance(raw_http, dict):
-            kwargs["create_http_options"] = types.HttpOptions.model_validate(raw_http)
+        if raw_http is not None:
+            kwargs["create_http_options"] = validate_tenant_http_options(
+                raw_http,
+                field_path="context_cache.create_http_options",
+            )
         return ContextCacheConfig(**kwargs)
 
     @staticmethod
@@ -522,6 +552,12 @@ class _AppAssemblyMixin:
         config_plugins = (agent_model.config or {}).get("plugins")
         if isinstance(config_plugins, list):
             configured_plugins.extend(config_plugins)
+        validate_tenant_plugin_specs(
+            configured_plugins,
+            allow_unsafe_host_plugins=bool(
+                not self._settings.is_production and self._settings.allow_local_environment
+            ),
+        )
 
         def _hydrate_safety_judge_specs(specs: list[Any]) -> list[Any]:
             hydrated: list[Any] = []

@@ -591,7 +591,9 @@ class SaasManagedEnvironment(BaseEnvironment):
         target_arg: Any = checked_path if adapter.backend_type == "e2b" else Path(checked_path)
         data = await adapter.environment.read_file(target_arg, ctx=ctx)
         if len(data) > policy.max_file_bytes:
-            raise PermissionDeniedError(
+            from saas_agent.sandbox.policy import SandboxPolicyViolationError
+
+            raise SandboxPolicyViolationError(
                 f"File '{path}' exceeds max_file_bytes ({len(data)} > {policy.max_file_bytes})"
             )
         await manager.touch_sandbox(
@@ -623,7 +625,9 @@ class SaasManagedEnvironment(BaseEnvironment):
         async for chunk in adapter.environment.read_file_stream(target_arg, ctx=ctx):
             total += len(chunk)
             if total > policy.max_file_bytes:
-                raise PermissionDeniedError(
+                from saas_agent.sandbox.policy import SandboxPolicyViolationError
+
+                raise SandboxPolicyViolationError(
                     f"File '{path}' exceeds max_file_bytes ({total} > {policy.max_file_bytes})"
                 )
             yield chunk
@@ -653,7 +657,9 @@ class SaasManagedEnvironment(BaseEnvironment):
         checked_path = policy.validate_file_path(path, working_dir=adapter.working_dir)
         size = len(content.encode("utf-8")) if isinstance(content, str) else len(content)
         if size > policy.max_file_bytes:
-            raise PermissionDeniedError(
+            from saas_agent.sandbox.policy import SandboxPolicyViolationError
+
+            raise SandboxPolicyViolationError(
                 f"Write to '{path}' exceeds max_file_bytes ({size} > {policy.max_file_bytes})"
             )
         target_arg: Any = checked_path if adapter.backend_type == "e2b" else Path(checked_path)

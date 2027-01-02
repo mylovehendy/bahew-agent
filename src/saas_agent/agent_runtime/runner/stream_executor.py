@@ -36,6 +36,7 @@ from google.adk import Runner
 from google.adk.agents import LlmAgent
 from google.adk.apps import App
 from google.adk.events import get_active_events
+from google.adk.events._abort_events import is_abort_event
 from google.adk.plugins import BasePlugin
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.tools.agent_tool import AgentTool
@@ -73,6 +74,7 @@ from saas_agent.agent_runtime.runner.recovery import _AGUIProtocolGateError
 from saas_agent.agent_runtime.runner.tree_utils import (
     _collect_output_schema_agent_names,
     _replace_agui_toolsets_in_tree,
+    close_node_external_resources,
 )
 from saas_agent.agent_runtime.session_adapter import (
     AppScopedSessionAdapter,
@@ -135,6 +137,7 @@ class _StreamExecutorMixin:
         initial_events: Optional[list[BaseEvent]] = None,
         abort_signal: Optional[asyncio.Event] = None,
         memory_enabled: Optional[bool] = None,
+        clear_open_interrupts_on_complete: bool = False,
     ) -> AsyncGenerator[BaseEvent, None]:
         """Shared ADK Runner + official `EventTranslator` stream loop for all execution paths."""
 
@@ -165,10 +168,6 @@ class _StreamExecutorMixin:
         runner = self.create_runner(
             app=effective_app,
             session_service=guarded_session_service,
-        )
-        plugin_emits_ui_widgets = any(
-            bool(getattr(p, "_emit_ui_widgets", False))
-            for p in getattr(effective_app, "plugins", None) or ()
         )
         client_tool_names = {
             getattr(t, "name", None)
@@ -226,8 +225,24 @@ class _StreamExecutorMixin:
 
         observed_lro_calls: dict[str, tuple[str, str]] = {}
         answered_tool_calls: set[str] = set()
+        emitted_ui_widget_ids: set[str] = set()
         observed_mcp_approvals: list[dict[str, Any]] = []
         pending_lro_id_remap: dict[str, str] = {}
+        deferred_hitl_ends: list[tuple[BaseEvent, Optional[str]]] = []
+
+        def _flush_deferred_ends_for(tc_id: Optional[str] = None) -> list[BaseEvent]:
+            if not deferred_hitl_ends:
+                return []
+            ready: list[BaseEvent] = []
+            remaining: list[tuple[BaseEvent, Optional[str]]] = []
+            for evt_item, sub_id in deferred_hitl_ends:
+                evt_tc_id = getattr(evt_item, "tool_call_id", None)
+                if tc_id is None or evt_tc_id == tc_id:
+                    ready.append(_attr(evt_item, sub_id))
+                else:
+                    remaining.append((evt_item, sub_id))
+            deferred_hitl_ends[:] = remaining
+            return ready
         terminal_adk_error: Optional[tuple[str, str]] = None
         ws_guard = _WhitespaceMessageGuard()
         a2ui_bridge = A2uiStreamBridge(
@@ -335,6 +350,14 @@ class _StreamExecutorMixin:
                     tc_id = getattr(pe, "tool_call_id", None)
                     if tc_id:
                         answered_tool_calls.add(tc_id)
+                elif (
+                    pe.type == EventType.CUSTOM
+                    and getattr(pe, "name", None) == "adk_ui_widget"
+                    and isinstance(getattr(pe, "value", None), Mapping)
+                ):
+                    raw_wid = pe.value.get("id")
+                    if raw_wid is not None and str(raw_wid):
+                        emitted_ui_widget_ids.add(str(raw_wid))
                 elif (
                     pe.type == EventType.CUSTOM
                     and getattr(pe, "name", None) == "provider_native_tool_result"
@@ -498,6 +521,9 @@ class _StreamExecutorMixin:
                                             observed_lro_calls[fc_id] = (fc_name, raw_args)
 
                             if has_lro_call:
+                                if hasattr(translator, "_close_reasoning_stream"):
+                                    async for r_close in translator._close_reasoning_stream():
+                                        yield _attr(r_close, active_sub_id)
                                 async for ag_ui_event in translator.translate_text_only(
                                     adk_event,
                                     business_thread_id,
@@ -508,10 +534,53 @@ class _StreamExecutorMixin:
                                 async for close_event in translator.force_close_streaming_message():
                                     for filtered_evt in _filter_text_event(close_event):
                                         yield _attr(filtered_evt, active_sub_id)
+                                # Emit thought signatures on LRO tool calls if translator supports it.
+                                if hasattr(translator, "_translate_function_call_signatures"):
+                                    ev_parts = getattr(getattr(adk_event, "content", None), "parts", None) or ()
+                                    async for sig_evt in translator._translate_function_call_signatures(ev_parts):
+                                        yield _attr(sig_evt, active_sub_id)
+                                # Translate parallel non-LRO function calls so they are not dropped.
+                                non_lro_fc_parts = [
+                                    p
+                                    for p in (getattr(getattr(adk_event, "content", None), "parts", None) or ())
+                                    if getattr(p, "function_call", None) is not None
+                                    and not (
+                                        getattr(p.function_call, "id", None)
+                                        and getattr(p.function_call, "id", None) in lro_ids
+                                    )
+                                ]
+                                if non_lro_fc_parts and hasattr(adk_event, "model_copy"):
+                                    non_lro_content = adk_event.content.model_copy(
+                                        update={"parts": non_lro_fc_parts}
+                                    )
+                                    non_lro_ev = adk_event.model_copy(
+                                        update={
+                                            "content": non_lro_content,
+                                            "long_running_tool_ids": set(),
+                                        }
+                                    )
+                                    async for non_lro_agui in translator.translate(
+                                        non_lro_ev,
+                                        business_thread_id,
+                                        run_id,
+                                    ):
+                                        if non_lro_agui.type in (
+                                            EventType.TOOL_CALL_START,
+                                            EventType.TOOL_CALL_ARGS,
+                                            EventType.TOOL_CALL_END,
+                                            EventType.TOOL_CALL_RESULT,
+                                        ):
+                                            yield _attr(non_lro_agui, active_sub_id)
                                 async for lro_event in translator.translate_lro_function_calls(
                                     sanitize_adk_event_for_client_translation(adk_event)
                                 ):
-                                    yield _attr(lro_event, active_sub_id)
+                                    if (
+                                        lro_event.type == EventType.TOOL_CALL_END
+                                        and getattr(lro_event, "tool_call_id", None) in observed_lro_calls
+                                    ):
+                                        deferred_hitl_ends.append((lro_event, active_sub_id))
+                                    else:
+                                        yield _attr(lro_event, active_sub_id)
                                 # Capture LRO ID remapping when partial emitted IDs differ from persisted ADK IDs.
                                 if not getattr(adk_event, "partial", False):
                                     consumed_idx: dict[str, int] = {}
@@ -565,27 +634,39 @@ class _StreamExecutorMixin:
                                             fr_id in translator.long_running_tool_ids
                                             or mapped_fr_id in translator.long_running_tool_ids
                                         )
-                                        if is_lro_fr and isinstance(fr_resp, dict):
-                                            for snap_evt in a2ui_bridge.maybe_emit_from_lro_function_response(
-                                                mapped_fr_id=mapped_fr_id,
-                                                fr_resp=fr_resp,
-                                                sub_id=active_sub_id,
-                                                attr_fn=_attr,
-                                            ):
-                                                yield snap_evt
-                                            if fr_resp.get("status") in ("failed", "error", "completed"):
+                                        if is_lro_fr:
+                                            is_aborted_fr = bool(is_abort_event(adk_event))
+                                            has_err_dict = (
+                                                isinstance(fr_resp, dict)
+                                                and (
+                                                    fr_resp.get("status") in ("failed", "error", "completed")
+                                                    or "error" in fr_resp
+                                                )
+                                            )
+                                            if is_aborted_fr or has_err_dict:
                                                 answered_tool_calls.add(fr_id)
                                                 answered_tool_calls.add(mapped_fr_id)
-                                                tc_res = ToolCallResultEvent(
-                                                    message_id=str(uuid.uuid4()),
-                                                    type=EventType.TOOL_CALL_RESULT,
-                                                    tool_call_id=mapped_fr_id,
-                                                    content=json.dumps(
-                                                        to_jsonable_python(fr_resp),
-                                                        ensure_ascii=False,
-                                                    ),
-                                                )
-                                                yield _attr(tc_res, active_sub_id)
+                                            if isinstance(fr_resp, dict):
+                                                for snap_evt in a2ui_bridge.maybe_emit_from_lro_function_response(
+                                                    mapped_fr_id=mapped_fr_id,
+                                                    fr_resp=fr_resp,
+                                                    sub_id=active_sub_id,
+                                                    attr_fn=_attr,
+                                                ):
+                                                    yield snap_evt
+                                                if not is_aborted_fr and fr_resp.get("status") in ("failed", "error", "completed"):
+                                                    for ready_end in _flush_deferred_ends_for(mapped_fr_id):
+                                                        yield ready_end
+                                                    tc_res = ToolCallResultEvent(
+                                                        message_id=str(uuid.uuid4()),
+                                                        type=EventType.TOOL_CALL_RESULT,
+                                                        tool_call_id=mapped_fr_id,
+                                                        content=json.dumps(
+                                                            to_jsonable_python(fr_resp),
+                                                            ensure_ascii=False,
+                                                        ),
+                                                    )
+                                                    yield _attr(tc_res, active_sub_id)
                             for snap_evt in a2ui_bridge.extract_inline_surface_events(
                                 adk_event=adk_event,
                                 run_id=run_id,
@@ -593,9 +674,20 @@ class _StreamExecutorMixin:
                                 attr_fn=_attr,
                             ):
                                 yield snap_evt
-                            if not plugin_emits_ui_widgets:
-                                for widget_evt in self._extract_ui_widget_events(adk_event):
-                                    yield _attr(widget_evt, active_sub_id)
+                            for pe_out in _drain_proxy_events():
+                                yield pe_out
+                            for widget_evt in self._extract_ui_widget_events(adk_event):
+                                raw_wid = (
+                                    widget_evt.value.get("id")
+                                    if isinstance(getattr(widget_evt, "value", None), Mapping)
+                                    else None
+                                )
+                                wid = str(raw_wid) if raw_wid is not None and str(raw_wid) else None
+                                if wid is not None and wid in emitted_ui_widget_ids:
+                                    continue
+                                if wid is not None:
+                                    emitted_ui_widget_ids.add(wid)
+                                yield _attr(widget_evt, active_sub_id)
                             evt_author = getattr(adk_event, "author", None)
                             for gem_evt in native_stream_tracker.extract_partial_gemini_progress(
                                 adk_event
@@ -645,10 +737,21 @@ class _StreamExecutorMixin:
                 yield _attr(confirm_evt)
             async for tc_end_evt in translator.flush_open_streaming_tool_calls():
                 yield _attr(tc_end_evt)
+            if hasattr(translator, "_close_reasoning_stream"):
+                async for r_close in translator._close_reasoning_stream():
+                    yield _attr(r_close)
             async for close_event in translator.force_close_streaming_message():
                 for filtered_evt in _filter_text_event(close_event):
                     yield _attr(filtered_evt)
             ws_guard.clear_pending()
+
+            if abort_signal is not None and abort_signal.is_set():
+                for ready_end in _flush_deferred_ends_for():
+                    yield ready_end
+                if tracker is not None:
+                    for sub_fin in tracker.flush_open_subagents(suspended=False):
+                        yield sub_fin
+                return
 
             suppressed_dlg_ids = set(
                 getattr(
@@ -687,6 +790,8 @@ class _StreamExecutorMixin:
                 ]
 
             if terminal_adk_error is not None and not interrupts:
+                for ready_end in _flush_deferred_ends_for():
+                    yield ready_end
                 if tracker is not None:
                     for sub_fin in tracker.flush_open_subagents(suspended=False):
                         yield sub_fin
@@ -701,7 +806,11 @@ class _StreamExecutorMixin:
                 for sub_fin in tracker.flush_open_subagents(suspended=bool(interrupts)):
                     yield sub_fin
 
-            if (pending_lro_id_remap or interrupts) and session_binding is not None:
+            if (
+                pending_lro_id_remap
+                or interrupts
+                or (clear_open_interrupts_on_complete and not interrupts)
+            ) and session_binding is not None:
                 from google.adk.events.event import Event as ADKEvent
                 from google.adk.events.event_actions import EventActions
 
@@ -726,6 +835,8 @@ class _StreamExecutorMixin:
                             for i in interrupts
                             if getattr(i, "id", None)
                         }
+                    elif clear_open_interrupts_on_complete and (remap_sess.state or {}).get("_ag_ui_open_interrupts"):
+                        post_delta["_ag_ui_open_interrupts"] = {}
                     if post_delta:
                         await guarded_session_service.append_event(
                             remap_sess,
@@ -735,6 +846,9 @@ class _StreamExecutorMixin:
                                 actions=EventActions(state_delta=post_delta),
                             ),
                         )
+
+            for ready_end in _flush_deferred_ends_for():
+                yield ready_end
 
             accumulated_predict_state: dict[str, Any] = {}
             for proxy in created_proxies:
@@ -794,6 +908,8 @@ class _StreamExecutorMixin:
                 with CancelScope(shield=True):
                     await compaction_observer.drain_pending_tasks()
                     await self.close_runner(runner, effective_app)
+                    if id(adk_app.root_agent) not in getattr(self, "_entry_by_node_id", {}):
+                        await close_node_external_resources(effective_app.root_agent)
             finally:
                 lease_stack.close()
 
@@ -866,6 +982,7 @@ class _StreamExecutorMixin:
                 adk_invocation_id=inv_id,
                 tracker=tracker,
                 abort_signal=abort_signal,
+                system_state=system_state,
             ):
                 yield evt
             return

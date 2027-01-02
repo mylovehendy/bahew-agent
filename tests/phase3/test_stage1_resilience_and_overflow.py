@@ -182,8 +182,10 @@ async def test_session_proxies_retry_transient_disconnect_and_fail_fast_on_scope
     )
     assert get_calls == 2
 
-    assert await guarded.append_event(sentinel_session, sentinel_event) is sentinel_event
-    assert append_calls == 2
+    # Non-idempotent append_event must fail fast instead of retrying on disconnect
+    with pytest.raises(ConnectionResetError, match="tcp reset"):
+        await guarded.append_event(sentinel_session, sentinel_event)
+    assert append_calls == 1
 
     # Scope violation must fail immediately without calling delegate or retrying
     delegate.get_session.reset_mock()

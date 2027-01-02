@@ -13,9 +13,11 @@ Security improvement over the upstream demo recipe:
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+import asyncio
 import logging
 import time
 from typing import Any, Optional
+import weakref
 
 from fastapi.openapi.models import HTTPBearer
 from google.adk.auth.auth_credential import (
@@ -24,6 +26,7 @@ from google.adk.auth.auth_credential import (
     OAuth2Auth,
 )
 from google.adk.auth.auth_tool import AuthConfig
+from google.adk.auth.oauth2_discovery import OAuth2DiscoveryManager
 from google.adk.tools.tool_context import ToolContext
 import httpx
 
@@ -78,9 +81,27 @@ def extract_secret_token(credential: Optional[AuthCredential]) -> Optional[str]:
     return None
 
 
+_REFRESH_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_refresh_lock(lock_key: str) -> asyncio.Lock:
+    lock = _REFRESH_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REFRESH_LOCKS[lock_key] = lock
+    return lock
+
+
 def _extract_token_url(auth_config: AuthConfig) -> Optional[str]:
     scheme = getattr(auth_config, "auth_scheme", None)
-    flows = getattr(scheme, "flows", None) if scheme is not None else None
+    if scheme is None:
+        return None
+    direct_endpoint = getattr(scheme, "token_endpoint", None)
+    if isinstance(direct_endpoint, str) and direct_endpoint.strip():
+        return direct_endpoint.strip()
+    flows = getattr(scheme, "flows", None)
     if flows is None:
         return None
     for flow_name in ("authorizationCode", "clientCredentials", "password"):
@@ -127,7 +148,7 @@ async def refresh_oauth2_credential(
     if not token_url:
         logger.warning("Cannot refresh OAuth2 credential: missing tokenUrl on auth_scheme")
         return None
-    await async_validate_remote_url(token_url, allow_private_urls=allow_private_urls)
+    await async_validate_remote_url(token_url, allow_private=allow_private_urls)
 
     raw_oauth2 = getattr(getattr(auth_config, "raw_auth_credential", None), "oauth2", None)
     client_id = getattr(oauth2, "client_id", None) or getattr(raw_oauth2, "client_id", None)
@@ -138,15 +159,24 @@ async def refresh_oauth2_credential(
         "grant_type": "refresh_token",
         "refresh_token": str(oauth2.refresh_token),
     }
-    if client_id:
-        form_data["client_id"] = str(client_id)
-    if client_secret:
-        form_data["client_secret"] = str(client_secret)
+    auth_method = str(
+        getattr(getattr(auth_config, "auth_scheme", None), "token_endpoint_auth_method", "")
+        or ""
+    ).strip().lower()
+    use_basic = auth_method == "client_secret_basic" and bool(client_id) and bool(client_secret)
+    if not use_basic:
+        if client_id:
+            form_data["client_id"] = str(client_id)
+        if client_secret:
+            form_data["client_secret"] = str(client_secret)
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=15.0)
+    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
     try:
-        resp = await client.post(token_url, data=form_data)
+        post_kwargs: dict[str, Any] = {"data": form_data}
+        if use_basic:
+            post_kwargs["auth"] = (str(client_id), str(client_secret))
+        resp = await client.post(token_url, **post_kwargs)
         if resp.status_code >= 400:
             logger.warning(
                 "OAuth2 token refresh failed for credential_key='%s': status=%d",
@@ -208,33 +238,41 @@ async def _load_and_refresh_from_service(
     if stored is None:
         return None
     if is_oauth2_credential_expired(stored):
-        refresher = refresh_handler or (
-            lambda cfg, cred: refresh_oauth2_credential(
-                cfg,
-                cred,
-                allow_private_urls=allow_private_urls,
-                raise_on_revoked=True,
+        lock_key = f"{id(credential_service)}:{auth_config.credential_key}"
+        async with _get_refresh_lock(lock_key):
+            # Re-check after acquiring lock so concurrent calls reuse the fresh token.
+            latest = await credential_service.load_credential(auth_config, context)
+            if latest is None:
+                return None
+            if not is_oauth2_credential_expired(latest):
+                return latest
+            refresher = refresh_handler or (
+                lambda cfg, cred: refresh_oauth2_credential(
+                    cfg,
+                    cred,
+                    allow_private_urls=allow_private_urls,
+                    raise_on_revoked=True,
+                )
             )
-        )
-        try:
-            refreshed = await refresher(auth_config, stored)
-        except _OAuth2RefreshRevokedError:
-            await credential_service.save_credential(
-                auth_config.model_copy(update={"exchanged_auth_credential": None}),
-                context,
+            try:
+                refreshed = await refresher(auth_config, latest)
+            except _OAuth2RefreshRevokedError:
+                await credential_service.save_credential(
+                    auth_config.model_copy(update={"exchanged_auth_credential": None}),
+                    context,
+                )
+                logger.warning(
+                    "Evicted revoked OAuth2 credential for credential_key='%s'",
+                    auth_config.credential_key,
+                )
+                return None
+            if refreshed is None:
+                return None
+            updated_cfg = auth_config.model_copy(
+                update={"exchanged_auth_credential": refreshed}
             )
-            logger.warning(
-                "Evicted revoked OAuth2 credential for credential_key='%s'",
-                auth_config.credential_key,
-            )
-            return None
-        if refreshed is None:
-            return None
-        updated_cfg = auth_config.model_copy(
-            update={"exchanged_auth_credential": refreshed}
-        )
-        await credential_service.save_credential(updated_cfg, context)
-        return refreshed
+            await credential_service.save_credential(updated_cfg, context)
+            return refreshed
     return stored
 
 
@@ -318,7 +356,56 @@ async def negotiate_oauth_credential(
     }
 
 
+class SaasOAuth2DiscoveryManager(OAuth2DiscoveryManager):
+    """SSRF-guarded wrapper around ADK's `OAuth2DiscoveryManager` (RFC 8414 & RFC 9728)."""
+
+    def __init__(self, *, allow_private_urls: bool = False) -> None:
+        self._allow_private_urls = bool(allow_private_urls)
+
+    async def discover_auth_server_metadata(self, issuer_url: str) -> Any:
+        safe_issuer = await async_validate_remote_url(
+            issuer_url, allow_private=self._allow_private_urls
+        )
+        metadata = await super().discover_auth_server_metadata(safe_issuer)
+        if metadata is None:
+            return None
+        for attr in (
+            "authorization_endpoint",
+            "token_endpoint",
+            "registration_endpoint",
+            "jwks_uri",
+            "revocation_endpoint",
+            "introspection_endpoint",
+        ):
+            val = getattr(metadata, attr, None)
+            if isinstance(val, str) and val.strip():
+                await async_validate_remote_url(
+                    val, allow_private=self._allow_private_urls
+                )
+        return metadata
+
+    async def discover_resource_metadata(self, resource_url: str) -> Any:
+        safe_resource = await async_validate_remote_url(
+            resource_url, allow_private=self._allow_private_urls
+        )
+        metadata = await super().discover_resource_metadata(safe_resource)
+        if metadata is None:
+            return None
+        for srv_url in getattr(metadata, "authorization_servers", None) or ():
+            if isinstance(srv_url, str) and srv_url.strip():
+                await async_validate_remote_url(
+                    srv_url, allow_private=self._allow_private_urls
+                )
+        jwks_uri = getattr(metadata, "jwks_uri", None)
+        if isinstance(jwks_uri, str) and jwks_uri.strip():
+            await async_validate_remote_url(
+                jwks_uri, allow_private=self._allow_private_urls
+            )
+        return metadata
+
+
 __all__ = [
+    "SaasOAuth2DiscoveryManager",
     "build_lookup_auth_config",
     "extract_secret_token",
     "is_oauth2_credential_expired",

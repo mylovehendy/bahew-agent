@@ -18,16 +18,19 @@ Supports building multi-app-safe ADK 2.0 `Workflow` graphs from JSON specs:
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+import copy
 import json
 import math
 import re
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 from google.adk.agents import BaseAgent, Context, LlmAgent
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.auth.auth_tool import AuthConfig
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
+from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.workflow import (
     BaseNode,
@@ -46,6 +49,214 @@ from saas_agent.domain.exceptions import DomainError
 
 _DYNAMIC_SCHEMA_CACHE: dict[str, type[BaseModel]] = {}
 
+_MAX_RETRY_ATTEMPTS = 10
+_MAX_RETRY_INITIAL_DELAY = 60.0
+_MAX_RETRY_MAX_DELAY = 300.0
+_MAX_RETRY_BACKOFF_FACTOR = 5.0
+_MAX_WORKFLOW_CONCURRENCY = 32
+_MAX_PARALLEL_WORKERS = 32
+
+
+def _validate_parallel_worker_opts(
+    raw_name: str,
+    node_spec: dict[str, Any],
+) -> tuple[bool, Optional[int]]:
+    parallel_worker = bool(node_spec.get("parallel_worker", False))
+    raw_max_pw = node_spec.get("max_parallel_workers")
+    if raw_max_pw is not None:
+        if not parallel_worker:
+            raise DomainError(
+                f"Workflow node '{raw_name}' sets 'max_parallel_workers' "
+                "without 'parallel_worker=True'"
+            )
+        if isinstance(raw_max_pw, bool):
+            raise DomainError(
+                f"Workflow node '{raw_name}' max_parallel_workers must be an integer between 1 and {_MAX_PARALLEL_WORKERS}"
+            )
+        try:
+            max_pw = int(raw_max_pw)
+        except (TypeError, ValueError) as exc:
+            raise DomainError(
+                f"Workflow node '{raw_name}' max_parallel_workers must be an integer"
+            ) from exc
+        if max_pw < 1 or max_pw > _MAX_PARALLEL_WORKERS:
+            raise DomainError(
+                f"Workflow node '{raw_name}' max_parallel_workers ({max_pw}) "
+                f"must be between 1 and {_MAX_PARALLEL_WORKERS}"
+            )
+        return True, max_pw
+    return parallel_worker, None
+
+
+def _parse_workflow_node_auth_config(
+    node_spec: dict[str, Any],
+    *,
+    allow_private_urls: bool = False,
+) -> Optional[AuthConfig]:
+    raw_auth_cfg = node_spec.get("auth_config")
+    if raw_auth_cfg is None:
+        if node_spec.get("auth_scheme") is None:
+            return None
+        raw_auth_cfg = {
+            "auth_scheme": node_spec.get("auth_scheme"),
+            "raw_auth_credential": node_spec.get("auth_credential"),
+            "credential_key": node_spec.get("credential_key"),
+        }
+    if isinstance(raw_auth_cfg, AuthConfig):
+        from saas_agent.agent_runtime.mcp_skills import (
+            extract_auth_scheme_urls,
+            validate_remote_url,
+        )
+
+        for auth_url in extract_auth_scheme_urls(raw_auth_cfg.auth_scheme):
+            validate_remote_url(auth_url, allow_private=allow_private_urls)
+        return raw_auth_cfg
+    if not isinstance(raw_auth_cfg, dict):
+        raise DomainError("Workflow node 'auth_config' must be an object or AuthConfig")
+
+    from saas_agent.agent_runtime.mcp_skills import (
+        _parse_auth_scheme_and_credential,
+        extract_auth_scheme_urls,
+        validate_remote_url,
+    )
+
+    for auth_url in extract_auth_scheme_urls(raw_auth_cfg.get("auth_scheme")):
+        validate_remote_url(auth_url, allow_private=allow_private_urls)
+    auth_scheme, auth_cred = _parse_auth_scheme_and_credential(
+        {
+            "auth_scheme": raw_auth_cfg.get("auth_scheme"),
+            "auth_credential": raw_auth_cfg.get("raw_auth_credential")
+            or raw_auth_cfg.get("auth_credential"),
+        }
+    )
+    cfg_kwargs: dict[str, Any] = {}
+    if auth_scheme is not None:
+        cfg_kwargs["auth_scheme"] = auth_scheme
+    if auth_cred is not None:
+        cfg_kwargs["raw_auth_credential"] = auth_cred
+    if raw_auth_cfg.get("credential_key") is not None:
+        cfg_kwargs["credential_key"] = str(raw_auth_cfg["credential_key"])
+    try:
+        return AuthConfig(**cfg_kwargs)
+    except ValidationError as exc:
+        raise DomainError(f"Invalid workflow node auth_config: {exc}") from exc
+
+
+def _parse_classifier_question(raw: Any) -> Any:
+    from google.adk.labs.classifiers import Binary, Choice, Score
+
+    if isinstance(raw, (Choice, Binary, Score)):
+        return raw
+    if not isinstance(raw, dict):
+        raise DomainError("Classifier question must be a dict or Choice/Binary/Score object")
+    q_data = dict(raw)
+    q_type = str(q_data.get("type") or "").strip().lower()
+    if not q_type:
+        criteria = q_data.get("criteria")
+        if isinstance(criteria, dict):
+            q_type = "choice"
+        elif isinstance(criteria, str):
+            q_type = "binary"
+        else:
+            raise DomainError("Classifier question requires 'type' ('choice', 'binary', or 'score')")
+        q_data["type"] = q_type
+    try:
+        if q_type == "choice":
+            return Choice.model_validate(q_data)
+        if q_type == "binary":
+            return Binary.model_validate(q_data)
+        if q_type == "score":
+            return Score.model_validate(q_data)
+    except ValidationError as exc:
+        raise DomainError(f"Invalid classifier question ({q_type}): {exc}") from exc
+    raise DomainError(f"Unsupported classifier question type: '{q_type}'")
+
+
+def build_classifier_node(
+    node_name: str,
+    spec: dict[str, Any],
+    *,
+    model: Any,
+    retry_config: Optional[RetryConfig] = None,
+    timeout: Optional[float] = None,
+    generate_content_config: Optional[Any] = None,
+) -> BaseNode:
+    """Build an ADK `ClassifierNode` backed by `LlmClassifier` using a unified `BaseLlm`."""
+    from google.adk.labs.classifiers import ClassifierNode, LlmClassifier
+
+    classifier_kwargs: dict[str, Any] = {"model": model}
+    if generate_content_config is not None:
+        classifier_kwargs["generate_content_config"] = generate_content_config
+    try:
+        classifier = LlmClassifier(**classifier_kwargs)
+    except (ValidationError, ValueError) as exc:
+        raise DomainError(f"Invalid LlmClassifier config for node '{node_name}': {exc}") from exc
+
+    node_kwargs: dict[str, Any] = {
+        "name": node_name,
+        "description": str(spec.get("description") or ""),
+        "classifier": classifier,
+    }
+    if spec.get("question") is not None:
+        node_kwargs["question"] = _parse_classifier_question(spec["question"])
+    if spec.get("questions") is not None:
+        raw_qs = spec["questions"]
+        if not isinstance(raw_qs, dict) or not raw_qs:
+            raise DomainError(f"Classifier node '{node_name}' 'questions' must be a non-empty dict")
+        node_kwargs["questions"] = {
+            str(q_name): _parse_classifier_question(q_spec)
+            for q_name, q_spec in raw_qs.items()
+        }
+    if spec.get("route_question") is not None:
+        node_kwargs["route_question"] = str(spec["route_question"])
+    if spec.get("routes") is not None:
+        raw_routes = spec["routes"]
+        if not isinstance(raw_routes, (list, tuple, set, frozenset)):
+            raise DomainError(f"Classifier node '{node_name}' 'routes' must be a list/set")
+        node_kwargs["routes"] = set(raw_routes)
+    if spec.get("threshold") is not None:
+        node_kwargs["threshold"] = float(spec["threshold"])
+    if spec.get("answer_key") is not None:
+        node_kwargs["answer_key"] = str(spec["answer_key"])
+    if retry_config is not None:
+        node_kwargs["retry_config"] = retry_config
+    if timeout is not None:
+        node_kwargs["timeout"] = timeout
+    try:
+        return ClassifierNode(**node_kwargs)
+    except (ValidationError, ValueError) as exc:
+        raise DomainError(f"Invalid ClassifierNode config for node '{node_name}': {exc}") from exc
+
+
+def _resolve_json_schema_field_type(
+    prop_spec: dict[str, Any],
+    *,
+    field_name: str,
+    model_prefix: str,
+) -> Any:
+    if isinstance(prop_spec.get("enum"), list) and prop_spec["enum"]:
+        return Literal[tuple(prop_spec["enum"])]
+    schema_type = str(prop_spec.get("type") or "string").lower()
+    if schema_type == "array":
+        items = prop_spec.get("items")
+        if isinstance(items, dict):
+            item_type = _resolve_json_schema_field_type(
+                items, field_name=f"{field_name}_item", model_prefix=model_prefix
+            )
+            return list[item_type]  # type: ignore[valid-type]
+        return list[Any]
+    if schema_type == "object" and isinstance(prop_spec.get("properties"), dict):
+        return resolve_pydantic_model_schema(prop_spec, f"{model_prefix}_{field_name}")
+    type_map: dict[str, Any] = {
+        "string": str,
+        "integer": int,
+        "number": float,
+        "boolean": bool,
+        "array": list[Any],
+        "object": dict[str, Any],
+    }
+    return type_map.get(schema_type, Any)
+
 
 def resolve_pydantic_model_schema(
     raw_schema: Any,
@@ -59,44 +270,29 @@ def resolve_pydantic_model_schema(
     if not isinstance(raw_schema, dict):
         raise DomainError(f"Unsupported schema type for '{model_name}': {type(raw_schema).__name__}")
 
-    props = raw_schema.get("properties") or {}
-    required = sorted(str(r) for r in (raw_schema.get("required") or []))
-    canonical_props: dict[str, dict[str, Any]] = {}
-    for field_name, prop_spec in sorted(props.items(), key=lambda kv: str(kv[0])):
-        if isinstance(prop_spec, dict):
-            canonical_props[str(field_name)] = {
-                "type": str(prop_spec.get("type") or "string").lower(),
-                "description": prop_spec.get("description"),
-                "has_default": "default" in prop_spec,
-                "default": prop_spec.get("default"),
-            }
-        else:
-            canonical_props[str(field_name)] = {"raw": True}
-
-    cache_key = json.dumps(
-        {"properties": canonical_props, "required": required},
-        sort_keys=True,
-        default=repr,
-    )
+    root_type = raw_schema.get("type")
+    props = raw_schema.get("properties")
+    if root_type is not None and str(root_type).lower() != "object" and not isinstance(props, dict):
+        raise DomainError(
+            f"JSON Schema for '{model_name}' must be an object schema with 'properties', got type={root_type!r}"
+        )
+    props = props or {}
+    cache_key = json.dumps(raw_schema, sort_keys=True, default=repr)
     cached = _DYNAMIC_SCHEMA_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    type_map: dict[str, Any] = {
-        "string": str,
-        "integer": int,
-        "number": float,
-        "boolean": bool,
-        "array": list[Any],
-        "object": dict[str, Any],
-    }
-    required_set = set(required)
+    required_set = {str(r) for r in (raw_schema.get("required") or [])}
     fields: dict[str, Any] = {}
     for field_name, prop_spec in props.items():
         if not isinstance(prop_spec, dict):
             fields[str(field_name)] = (Any, ...)
             continue
-        py_type = type_map.get(str(prop_spec.get("type") or "string").lower(), Any)
+        py_type = _resolve_json_schema_field_type(
+            prop_spec,
+            field_name=str(field_name),
+            model_prefix=model_name,
+        )
         desc = prop_spec.get("description")
         default = prop_spec.get("default")
         if str(field_name) in required_set and "default" not in prop_spec:
@@ -124,10 +320,24 @@ def _parse_retry_config(raw: Any) -> Optional[RetryConfig]:
         return None
     kwargs: dict[str, Any] = {}
     if raw.get("max_attempts") is not None:
-        kwargs["max_attempts"] = int(raw["max_attempts"])
+        max_attempts = int(raw["max_attempts"])
+        if max_attempts > _MAX_RETRY_ATTEMPTS:
+            raise DomainError(
+                f"retry_config.max_attempts ({max_attempts}) exceeds maximum {_MAX_RETRY_ATTEMPTS}"
+            )
+        kwargs["max_attempts"] = max_attempts
+    float_caps = {
+        "initial_delay": _MAX_RETRY_INITIAL_DELAY,
+        "max_delay": _MAX_RETRY_MAX_DELAY,
+        "backoff_factor": _MAX_RETRY_BACKOFF_FACTOR,
+    }
     for key in ("initial_delay", "max_delay", "backoff_factor", "jitter"):
         if raw.get(key) is not None:
-            kwargs[key] = float(raw[key])
+            val = float(raw[key])
+            cap = float_caps.get(key)
+            if cap is not None and val > cap:
+                raise DomainError(f"retry_config.{key} ({val}) exceeds maximum {cap}")
+            kwargs[key] = val
     if "exceptions" in raw and raw["exceptions"] is not None:
         raw_exceptions = raw["exceptions"]
         if isinstance(raw_exceptions, (str, bytes, bytearray)) or not isinstance(
@@ -202,6 +412,7 @@ def _build_escalation_checker_node(
     *,
     retry_config: Optional[RetryConfig] = None,
     timeout: Optional[float] = None,
+    auth_config: Optional[AuthConfig] = None,
 ) -> FunctionNode:
     state_key = str(spec.get("state_key") or "").strip()
     if not state_key:
@@ -252,6 +463,9 @@ def _build_escalation_checker_node(
         kwargs["retry_config"] = retry_config
     if timeout is not None:
         kwargs["timeout"] = timeout
+    if auth_config is not None:
+        kwargs["auth_config"] = auth_config
+        kwargs["rerun_on_resume"] = True
     return FunctionNode(**kwargs)
 
 
@@ -334,6 +548,7 @@ def _build_human_input_node(
     *,
     retry_config: Optional[RetryConfig],
     timeout: Optional[float],
+    auth_config: Optional[AuthConfig] = None,
 ) -> FunctionNode:
     message = str(spec.get("message") or "Please provide input to continue the workflow.")
     payload = spec.get("payload")
@@ -363,13 +578,16 @@ def _build_human_input_node(
             response_schema=response_schema,
         )
 
-    return FunctionNode(
-        func=_human_input_step,
-        name=node_name,
-        rerun_on_resume=bool(spec.get("rerun_on_resume", False)),
-        retry_config=retry_config,
-        timeout=timeout,
-    )
+    fn_kwargs: dict[str, Any] = {
+        "func": _human_input_step,
+        "name": node_name,
+        "rerun_on_resume": bool(spec.get("rerun_on_resume", False)) or (auth_config is not None),
+        "retry_config": retry_config,
+        "timeout": timeout,
+    }
+    if auth_config is not None:
+        fn_kwargs["auth_config"] = auth_config
+    return FunctionNode(**fn_kwargs)
 
 
 def _build_router_node(
@@ -378,6 +596,7 @@ def _build_router_node(
     *,
     retry_config: Optional[RetryConfig],
     timeout: Optional[float],
+    auth_config: Optional[AuthConfig] = None,
 ) -> FunctionNode:
     rules = [r for r in (spec.get("rules") or []) if isinstance(r, dict)]
     default_route = spec.get("default_route", DEFAULT_ROUTE)
@@ -459,12 +678,16 @@ def _build_router_node(
             branch=ctx.branch,
         )
 
-    return FunctionNode(
-        func=_router_step,
-        name=node_name,
-        retry_config=retry_config,
-        timeout=timeout,
-    )
+    fn_kwargs: dict[str, Any] = {
+        "func": _router_step,
+        "name": node_name,
+        "retry_config": retry_config,
+        "timeout": timeout,
+    }
+    if auth_config is not None:
+        fn_kwargs["auth_config"] = auth_config
+        fn_kwargs["rerun_on_resume"] = True
+    return FunctionNode(**fn_kwargs)
 
 
 def _build_transform_node(
@@ -473,6 +696,7 @@ def _build_transform_node(
     *,
     retry_config: Optional[RetryConfig],
     timeout: Optional[float],
+    auth_config: Optional[AuthConfig] = None,
 ) -> FunctionNode:
     template = spec.get("template")
     pick_keys = spec.get("pick_keys")
@@ -496,12 +720,16 @@ def _build_transform_node(
             return {"input": _text_of_input(node_input), **static_merge}
         return _text_of_input(node_input)
 
-    return FunctionNode(
-        func=_transform_step,
-        name=node_name,
-        retry_config=retry_config,
-        timeout=timeout,
-    )
+    fn_kwargs: dict[str, Any] = {
+        "func": _transform_step,
+        "name": node_name,
+        "retry_config": retry_config,
+        "timeout": timeout,
+    }
+    if auth_config is not None:
+        fn_kwargs["auth_config"] = auth_config
+        fn_kwargs["rerun_on_resume"] = True
+    return FunctionNode(**fn_kwargs)
 
 
 def build_declarative_graph_workflow(
@@ -511,6 +739,8 @@ def build_declarative_graph_workflow(
     llm_node_builder: Callable[[dict[str, Any]], BaseAgent],
     a2a_node_builder: Callable[[dict[str, Any]], BaseAgent],
     tool_resolver: Optional[Callable[[dict[str, Any]], Any]] = None,
+    classifier_node_builder: Optional[Callable[[dict[str, Any]], BaseNode]] = None,
+    allow_private_urls: bool = False,
 ) -> Workflow:
     """Build an ADK 2.0 `Workflow` from a declarative JSON graph specification."""
     raw_nodes = workflow_spec.get("nodes") or []
@@ -533,6 +763,10 @@ def build_declarative_graph_workflow(
             if node_spec.get("timeout") is not None
             else None
         )
+        auth_cfg = _parse_workflow_node_auth_config(
+            node_spec, allow_private_urls=allow_private_urls
+        )
+        parallel_worker, max_pw = _validate_parallel_worker_opts(raw_name, node_spec)
 
         if kind == "join":
             node_obj: BaseNode = JoinNode(
@@ -553,6 +787,7 @@ def build_declarative_graph_workflow(
                 node_spec,
                 retry_config=retry_cfg,
                 timeout=timeout,
+                auth_config=auth_cfg,
             )
         elif kind == "router":
             node_obj = _build_router_node(
@@ -560,6 +795,7 @@ def build_declarative_graph_workflow(
                 node_spec,
                 retry_config=retry_cfg,
                 timeout=timeout,
+                auth_config=auth_cfg,
             )
         elif kind == "transform":
             node_obj = _build_transform_node(
@@ -567,6 +803,7 @@ def build_declarative_graph_workflow(
                 node_spec,
                 retry_config=retry_cfg,
                 timeout=timeout,
+                auth_config=auth_cfg,
             )
         elif kind == "escalation_checker":
             node_obj = _build_escalation_checker_node(
@@ -574,7 +811,16 @@ def build_declarative_graph_workflow(
                 node_spec,
                 retry_config=retry_cfg,
                 timeout=timeout,
+                auth_config=auth_cfg,
             )
+        elif kind == "classifier":
+            if classifier_node_builder is None:
+                raise DomainError(
+                    "Workflow classifier nodes require a classifier_node_builder"
+                )
+            spec_copy = dict(node_spec)
+            spec_copy["name"] = node_name
+            node_obj = classifier_node_builder(spec_copy)
         elif kind == "tool":
             if tool_resolver is None:
                 raise DomainError("Workflow tool nodes require a tool_resolver")
@@ -584,31 +830,55 @@ def build_declarative_graph_workflow(
                 node_kwargs["retry_config"] = retry_cfg
             if timeout is not None:
                 node_kwargs["timeout"] = timeout
-            parallel_worker = bool(node_spec.get("parallel_worker", False))
             if node_spec.get("parallel_worker") is not None:
                 node_kwargs["parallel_worker"] = parallel_worker
-            if node_spec.get("max_parallel_workers") is not None:
-                if not parallel_worker:
-                    raise DomainError(
-                        f"Workflow tool node '{raw_name}' sets 'max_parallel_workers' "
-                        "without 'parallel_worker=True'"
-                    )
-                node_kwargs["max_parallel_workers"] = int(node_spec["max_parallel_workers"])
-            if node_spec.get("parameter_binding") in ("state", "node_input"):
-                node_kwargs["parameter_binding"] = node_spec["parameter_binding"]
-            if node_spec.get("require_confirmation") is not None:
-                node_kwargs["require_confirmation"] = bool(node_spec["require_confirmation"])
-            if (
-                node_spec.get("parameter_binding") in ("state", "node_input")
-                or node_spec.get("require_confirmation") is not None
-            ):
+            if max_pw is not None:
+                node_kwargs["max_parallel_workers"] = max_pw
+            param_binding = node_spec.get("parameter_binding")
+            req_confirm = node_spec.get("require_confirmation")
+            if param_binding == "state":
+                node_kwargs["parameter_binding"] = "state"
+                if auth_cfg is not None:
+                    node_kwargs["auth_config"] = auth_cfg
+                    node_kwargs["rerun_on_resume"] = True
+                if req_confirm is not None:
+                    node_kwargs["require_confirmation"] = bool(req_confirm)
+                    if req_confirm:
+                        node_kwargs["rerun_on_resume"] = True
                 if isinstance(tool_like, FunctionTool) and callable(getattr(tool_like, "func", None)):
                     tool_like = tool_like.func
                 elif not callable(tool_like):
                     raise DomainError(
-                        f"Workflow tool node '{raw_name}' with 'require_confirmation' or "
-                        "'parameter_binding' requires a Python callable or FunctionTool"
+                        f"Workflow tool node '{raw_name}' with 'parameter_binding=\"state\"' "
+                        "requires a Python callable or FunctionTool"
                     )
+            elif isinstance(tool_like, BaseTool):
+                if auth_cfg is not None:
+                    raise DomainError(
+                        "Workflow node auth_config requires a FunctionNode "
+                        "(set parameter_binding='state' for FunctionTool nodes)"
+                    )
+                # Keep BaseTool wrapped as ADK _ToolNode to preserve plugin tool callbacks & node_input binding.
+                if req_confirm is not None:
+                    cloned_tool = copy.copy(tool_like)
+                    if isinstance(cloned_tool, FunctionTool):
+                        cloned_tool._require_confirmation = bool(req_confirm)
+                    elif bool(req_confirm):
+                        async def _always_confirm(_args: dict[str, Any], _ctx: Any = None) -> bool:
+                            return True
+
+                        cloned_tool.check_require_confirmation = _always_confirm
+                    tool_like = cloned_tool
+            else:
+                if auth_cfg is not None:
+                    node_kwargs["auth_config"] = auth_cfg
+                    node_kwargs["rerun_on_resume"] = True
+                if param_binding == "node_input":
+                    node_kwargs["parameter_binding"] = "node_input"
+                if req_confirm is not None:
+                    node_kwargs["require_confirmation"] = bool(req_confirm)
+                    if req_confirm:
+                        node_kwargs["rerun_on_resume"] = True
             node_obj = wrap_workflow_node(tool_like, **node_kwargs)
         elif kind == "workflow":
             sub_wf_spec = node_spec.get("workflow")
@@ -620,27 +890,52 @@ def build_declarative_graph_workflow(
                 llm_node_builder=llm_node_builder,
                 a2a_node_builder=a2a_node_builder,
                 tool_resolver=tool_resolver,
+                classifier_node_builder=classifier_node_builder,
+                allow_private_urls=allow_private_urls,
             )
+            wf_updates: dict[str, Any] = {}
             if retry_cfg is not None:
-                node_obj = node_obj.model_copy(update={"retry_config": retry_cfg})
+                wf_updates["retry_config"] = retry_cfg
             if timeout is not None:
-                node_obj = node_obj.model_copy(update={"timeout": timeout})
+                wf_updates["timeout"] = timeout
+            if wf_updates:
+                node_obj = node_obj.model_copy(update=wf_updates)
         elif kind == "a2a":
             node_obj = a2a_node_builder(node_spec)
+            a2a_updates: dict[str, Any] = {}
             if retry_cfg is not None:
-                node_obj = node_obj.model_copy(update={"retry_config": retry_cfg})
+                a2a_updates["retry_config"] = retry_cfg
             if timeout is not None:
-                node_obj = node_obj.model_copy(update={"timeout": timeout})
+                a2a_updates["timeout"] = timeout
+            if a2a_updates:
+                node_obj = (
+                    node_obj.clone(update=a2a_updates)
+                    if hasattr(node_obj, "clone")
+                    else node_obj.model_copy(update=a2a_updates)
+                )
         elif kind == "llm_agent":
             spec_copy = dict(node_spec)
             spec_copy["name"] = node_name
             node_obj = llm_node_builder(spec_copy)
+            llm_updates: dict[str, Any] = {}
             if retry_cfg is not None:
-                node_obj = node_obj.model_copy(update={"retry_config": retry_cfg})
+                llm_updates["retry_config"] = retry_cfg
             if timeout is not None:
-                node_obj = node_obj.model_copy(update={"timeout": timeout})
+                llm_updates["timeout"] = timeout
+            if llm_updates:
+                node_obj = (
+                    node_obj.clone(update=llm_updates)
+                    if hasattr(node_obj, "clone")
+                    else node_obj.model_copy(update=llm_updates)
+                )
         else:
             raise DomainError(f"Unsupported workflow node kind: '{kind}'")
+
+        if parallel_worker and kind not in ("llm_agent", "tool"):
+            pw_kwargs: dict[str, Any] = {"name": node_name, "parallel_worker": True}
+            if max_pw is not None:
+                pw_kwargs["max_parallel_workers"] = max_pw
+            node_obj = wrap_workflow_node(node_obj, **pw_kwargs)
 
         nodes_by_name[raw_name] = node_obj
         nodes_by_name[node_name] = node_obj
@@ -705,11 +1000,23 @@ def build_declarative_graph_workflow(
         "name": sanitize_node_name(workflow_name),
         "edges": parsed_edges,
     }
+    if workflow_spec.get("description") is not None:
+        wf_kwargs["description"] = str(workflow_spec["description"])
+    if workflow_spec.get("timeout") is not None:
+        wf_timeout = _coerce_number(workflow_spec["timeout"])
+        if wf_timeout is None or wf_timeout <= 0:
+            raise DomainError("workflow.timeout must be a positive finite number")
+        wf_kwargs["timeout"] = wf_timeout
     wf_retry = _parse_retry_config(workflow_spec.get("retry_config"))
     if wf_retry is not None:
         wf_kwargs["retry_config"] = wf_retry
     if workflow_spec.get("max_concurrency") is not None:
-        wf_kwargs["max_concurrency"] = int(workflow_spec["max_concurrency"])
+        max_conc = int(workflow_spec["max_concurrency"])
+        if max_conc < 1 or max_conc > _MAX_WORKFLOW_CONCURRENCY:
+            raise DomainError(
+                f"workflow.max_concurrency ({max_conc}) must be between 1 and {_MAX_WORKFLOW_CONCURRENCY}"
+            )
+        wf_kwargs["max_concurrency"] = max_conc
     if workflow_spec.get("input_schema") is not None:
         wf_kwargs["input_schema"] = resolve_pydantic_model_schema(
             workflow_spec["input_schema"], f"{workflow_name}_Input"

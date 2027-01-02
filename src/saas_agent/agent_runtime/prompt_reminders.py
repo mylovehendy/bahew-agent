@@ -234,10 +234,14 @@ class VolatileReminderPlugin(BasePlugin):
             return None
 
         contents = list(getattr(llm_request, "contents", None) or [])
+        transient_list = getattr(llm_request, "_transient_user_contents", None)
         for text in reminders:
-            contents.append(
-                types.Content(role="user", parts=[types.Part.from_text(text=text)])
+            reminder_content = types.Content(
+                role="user", parts=[types.Part.from_text(text=text)]
             )
+            contents.append(reminder_content)
+            if isinstance(transient_list, list):
+                transient_list.append(reminder_content)
         llm_request.contents = contents
         return None
 

@@ -1373,6 +1373,14 @@ class DelegationCoordinator:
                 sched_ints = getattr(sched_state, "interrupt_ids", None)
                 if isinstance(sched_ints, set):
                     sched_ints.difference_update(suppressed)
+                wf_sched_state = getattr(
+                    getattr(tool_context, "_workflow_scheduler", None),
+                    "_state",
+                    None,
+                )
+                wf_sched_ints = getattr(wf_sched_state, "interrupt_ids", None)
+                if isinstance(wf_sched_ints, set):
+                    wf_sched_ints.difference_update(suppressed)
             return DelegationOutcome(
                 status="error",
                 mode=mode,

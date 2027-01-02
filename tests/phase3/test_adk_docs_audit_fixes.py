@@ -1217,17 +1217,39 @@ def test_p1_3_4_graph_tool_unwrap_temp_state_reserved_user_and_root_single_turn(
     )
     assert any(getattr(n, "name", None) == "tool_a" for n in wf.graph.nodes)
 
-    # Non-callable BaseTool with require_confirmation raises DomainError
+    # Non-callable BaseTool with require_confirmation wraps as ADK _ToolNode
     class _OpaqueTool(BaseTool):
         def __init__(self) -> None:
             super().__init__(name="opaque", description="opaque")
 
+    wf_opaque = build_declarative_graph_workflow(
+        workflow_name="wf_tool_opaque",
+        workflow_spec={
+            "nodes": [
+                {"name": "tool_b", "kind": "tool", "tool_name": "opaque", "require_confirmation": True}
+            ],
+            "edges": [{"from": "START", "to": "tool_b"}],
+        },
+        llm_node_builder=lambda s: _DummyNode(name=s["name"]),
+        a2a_node_builder=lambda s: _DummyNode(name=s["name"]),
+        tool_resolver=lambda _s: _OpaqueTool(),
+    )
+    tool_b_node = next(n for n in wf_opaque.graph.nodes if getattr(n, "name", None) == "tool_b")
+    assert getattr(tool_b_node, "tool", None) is not None
+
+    # Non-callable BaseTool with parameter_binding="state" still raises DomainError
     with pytest.raises(DomainError, match="requires a Python callable or FunctionTool"):
         build_declarative_graph_workflow(
             workflow_name="wf_tool_bad",
             workflow_spec={
                 "nodes": [
-                    {"name": "tool_b", "kind": "tool", "tool_name": "opaque", "require_confirmation": True}
+                    {
+                        "name": "tool_b",
+                        "kind": "tool",
+                        "tool_name": "opaque",
+                        "parameter_binding": "state",
+                        "require_confirmation": True,
+                    }
                 ],
                 "edges": [{"from": "START", "to": "tool_b"}],
             },

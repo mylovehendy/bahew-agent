@@ -880,17 +880,22 @@ class SaasLoadArtifactsTool(LoadArtifactsTool):
                     if artifact_part is None:
                         continue
 
-                    llm_request.contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[
-                                types.Part.from_text(
-                                    text=f"Artifact {requested_name} is:"
-                                ),
-                                artifact_part,
-                            ],
-                        )
+                    artifact_msg = types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=f"Artifact {requested_name} is:"
+                            ),
+                            artifact_part,
+                        ],
                     )
+                    insert_transient = getattr(
+                        llm_request, "_insert_transient_user_content", None
+                    )
+                    if callable(insert_transient):
+                        insert_transient([artifact_msg])
+                    else:
+                        llm_request.contents.append(artifact_msg)
                     loaded_count += 1
 
         if loaded_count > 0:
@@ -1343,6 +1348,11 @@ def resolve_builtin_tools(
     *,
     model_provider: Optional[str] = None,
     settings: Optional[Settings] = None,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    provider_credentials: Optional[Any] = None,
+    default_model_name: Optional[str] = None,
+    skip_model_consult: bool = False,
 ) -> list[Any]:
     """Resolve enabled built-in tool functions, ADK tools, or provider native tools."""
     tools: list[Any] = []
@@ -1397,9 +1407,20 @@ def resolve_builtin_tools(
         if fn is not None:
             tools.append(fn)
         elif name == "model_consult":
-            from google.adk.tools.model_consult import ModelConsultTool
-
-            tools.append(ModelConsultTool())
+            if skip_model_consult:
+                continue
+            cfg = settings or get_settings()
+            tools.append(
+                _build_model_consult_tool(
+                    {},
+                    settings=cfg,
+                    default_provider=model_provider,
+                    default_model_name=default_model_name,
+                    api_key=api_key,
+                    api_base=api_base,
+                    provider_credentials=provider_credentials,
+                )
+            )
     return tools
 
 
@@ -1408,38 +1429,85 @@ def _build_model_consult_tool(
     *,
     settings: Settings,
     default_provider: Optional[str],
+    default_model_name: Optional[str] = None,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    provider_credentials: Optional[Any] = None,
 ) -> Any:
-    """Build ADK `ModelConsultTool`, routing custom advisor providers through `resolve_adk_model`."""
+    """Build ADK `ModelConsultTool` with BYOK routing, SSRF protection, and usage metering."""
+    from google.adk.models.base_llm import BaseLlm
     from google.adk.tools.model_consult import ModelConsultContextConfig, ModelConsultTool
+    from saas_agent.agent_runtime.mcp_skills import validate_remote_url
+    from saas_agent.agent_runtime.model_router import (
+        _MeteredAuxiliaryLlm,
+        _lookup_provider_creds,
+        normalize_provider_name,
+        resolve_adk_model,
+    )
 
     spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
-    kwargs: dict[str, Any] = {}
-    if spec.get("model_provider") or spec.get("advisor_model_provider"):
-        from saas_agent.agent_runtime.model_router import resolve_adk_model
+    if spec.get("api_base"):
+        validate_remote_url(
+            str(spec["api_base"]),
+            allow_private=bool(getattr(settings, "allow_private_remote_urls", False)),
+        )
 
-        adv_provider = str(
-            spec.get("model_provider") or spec.get("advisor_model_provider")
-        )
+    kwargs: dict[str, Any] = {}
+    advisor_llm: Any = None
+    explicit_provider = spec.get("model_provider") or spec.get("advisor_model_provider")
+    raw_model = spec.get("model")
+
+    if isinstance(raw_model, BaseLlm):
+        advisor_llm = raw_model
+    elif explicit_provider or isinstance(raw_model, str) or default_provider:
+        adv_provider = str(explicit_provider or default_provider or settings.default_model_provider)
         adv_model_name = str(
-            spec.get("model") or spec.get("model_name") or settings.default_model_name
+            (raw_model if isinstance(raw_model, str) and raw_model.strip() else None)
+            or spec.get("model_name")
+            or (
+                default_model_name
+                if not explicit_provider
+                and default_provider
+                and normalize_provider_name(adv_provider) == normalize_provider_name(default_provider)
+                else None
+            )
+            or settings.default_model_name
         )
-        kwargs["model"] = resolve_adk_model(
+        cred_key, cred_base = _lookup_provider_creds(
+            provider_credentials, adv_provider, adv_model_name
+        )
+        if (
+            cred_key is None
+            and cred_base is None
+            and default_provider
+            and normalize_provider_name(adv_provider) == normalize_provider_name(default_provider)
+        ):
+            cred_key = api_key
+            cred_base = api_base
+        eff_key = cred_key if cred_key is not None else spec.get("api_key")
+        eff_base = str(spec["api_base"]) if spec.get("api_base") else cred_base
+        advisor_llm = resolve_adk_model(
             model_provider=adv_provider,
             model_name=adv_model_name,
-            api_key=spec.get("api_key"),
-            api_base=spec.get("api_base"),
+            api_key=eff_key,
+            api_base=eff_base,
+            provider_credentials=provider_credentials,
             settings=settings,
         )
-    elif spec.get("model") is not None:
-        kwargs["model"] = spec["model"]
-    elif default_provider and default_provider not in ("gemini", "google", "google_genai", "vertex"):
-        from saas_agent.agent_runtime.model_router import resolve_adk_model
-
-        kwargs["model"] = resolve_adk_model(
+    elif raw_model is not None:
+        advisor_llm = raw_model
+    else:
+        advisor_llm = resolve_adk_model(
             model_provider=settings.default_model_provider,
             model_name=settings.default_model_name,
+            provider_credentials=provider_credentials,
             settings=settings,
         )
+
+    if isinstance(advisor_llm, BaseLlm) and not isinstance(advisor_llm, _MeteredAuxiliaryLlm):
+        advisor_llm = _MeteredAuxiliaryLlm(inner=advisor_llm)
+    if advisor_llm is not None:
+        kwargs["model"] = advisor_llm
 
     for int_key in ("max_uses", "session_max_uses", "max_output_tokens"):
         if spec.get(int_key) is not None:
@@ -1469,6 +1537,10 @@ def resolve_configured_tools(
     settings: Optional[Settings] = None,
     model_provider: Optional[str] = None,
     app_id: Optional[Any] = None,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    provider_credentials: Optional[Any] = None,
+    model_name: Optional[str] = None,
 ) -> list[Any]:
     """Resolve parameterized ADK tools and declarative ``provider_tools``."""
     cfg = settings or get_settings()
@@ -1576,6 +1648,10 @@ def resolve_configured_tools(
                 raw_consult,
                 settings=cfg,
                 default_provider=model_provider,
+                default_model_name=model_name,
+                api_key=api_key,
+                api_base=api_base,
+                provider_credentials=provider_credentials,
             )
         )
 

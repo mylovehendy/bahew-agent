@@ -23,7 +23,8 @@
 ## 主要运行路径
 
 1. **创建与获取绑定**：[`AppScopedSessionAdapter`](../../src/saas_agent/agent_runtime/session_adapter.py) 在事务内创建/查找 `adk_session_bindings` 并确保 ADK `Session` 存在；`ensure_session_for_conversation(..., force_rotate=True)` 用于轮换会话，原会话保留供审计追溯。
-2. **代理隔离守卫**：每次执行构建单次作用域的 `GuardedSessionServiceProxy(binding)`，拦截 `create_session`、`get_session`、`list_sessions`、`delete_session`、`append_event` 与 `get_user_state`，拒绝任何跨 App / 跨 User / 跨 Session 操作。
+2. **代理隔离守卫**：每次执行构建单次作用域的 `GuardedSessionServiceProxy(binding)`，拦截 `create_session`、`get_session`、`list_sessions`、`delete_session`、`append_event` 与 `get_user_state`（`_AppScopedSessionProxy` 同步实现 `get_user_state`），拒绝任何跨 App / 跨 User / 跨 Session 操作；`create_session` 遇 `AlreadyExistsError` 自动幂等回查；非幂等的 `append_event`/`append_events` 不再经 `retry_on_disconnect` 重试，避免断线半提交导致重复写入。FastAPI 全局异常处理器及 `RuntimeError.__cause__` 链将 ADK `AlreadyExistsError`/`StaleSessionError` 映射为 `409`、`NotFoundError`/`SessionNotFoundError`/`InvocationNotFoundError` 映射为 `404`、`InputValidationError` 映射为 `400`、`SessionPersistenceError` 映射为 `503`。
+   - `RunEventBatchPublisher` 严格在 PostgreSQL Outbox 提交成功后才向 Redis Streams 推送，消除未提交幽灵事件。
 3. **REST 端点（[`conversations.py`](../../src/saas_agent/api_gateway/routers/conversations.py)）**：
    - `POST/GET /v1/conversations`、`GET/PATCH/DELETE /v1/conversations/{conversation_id}`：按 `(app_id, user_id)` 隔离；删除/归档时同步清理关联沙箱。
    - `POST /v1/conversations/{conversation_id}/rotate-session`：轮换前触发长期记忆异步摄取，再绑定新 ADK Session。

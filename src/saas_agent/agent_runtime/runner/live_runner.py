@@ -65,26 +65,16 @@ class _LiveRunnerMixin:
     @staticmethod
     def _detect_tree_live_architecture(root_node: Any) -> str:
         """Inspect built ADK `LlmAgent`/`Workflow` tree to detect `CascadeLive` vs `speech_to_speech`."""
-        visited: set[int] = set()
+        from saas_agent.agent_runtime.runner.tree_utils import iter_agent_tree_nodes
 
-        def _visit(node: Any) -> bool:
-            if node is None or id(node) in visited:
-                return False
-            visited.add(id(node))
-            if isinstance(getattr(node, "model", None), CascadeLive):
-                return True
-            for sub in getattr(node, "sub_agents", None) or ():
-                if _visit(sub):
-                    return True
-            if isinstance(node, Workflow) and getattr(node, "graph", None) is not None:
-                for wf_node in getattr(node.graph, "nodes", None) or ():
-                    if wf_node is START or getattr(wf_node, "name", None) == START.name:
-                        continue
-                    if _visit(wf_node):
-                        return True
-            return False
-
-        return "cascade" if _visit(root_node) else "speech_to_speech"
+        return (
+            "cascade"
+            if any(
+                isinstance(getattr(node, "model", None), CascadeLive)
+                for node in iter_agent_tree_nodes(root_node)
+            )
+            else "speech_to_speech"
+        )
 
     @staticmethod
     def _validate_live_agent_tree(agent_model: AgentModel, root_node: Any) -> None:

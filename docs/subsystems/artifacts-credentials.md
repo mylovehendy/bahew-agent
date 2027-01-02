@@ -23,7 +23,7 @@
 ## 主要运行路径
 
 1. **Artifact 读写与并发版本安全**：
-   - `save_artifact` 解析并校验 `app_name` / `user_id` 命名空间归属（`_parse_adk_scope`），在 PostgreSQL 事务内使用 `pg_advisory_xact_lock(hashtext(...))` 串行分配递增 `version` 并配合 `IntegrityError` 重试与孤儿 blob 清理。
+   - `save_artifact` 与 `list_artifact_keys` 校验 `app_name`/`user_id`/`session_id`（拒绝保留名 `"__user__"`）及 `filename`（拒绝空值、`\x00`、绝对路径、`..`、`/versions/`），并拒绝 `inline_data.data is None` 或空白 `file_uri`；在 PostgreSQL 事务内使用 `pg_advisory_xact_lock(hashtext(...))` 串行分配递增 `version` 并配合 `IntegrityError` 重试；任何异常（含非 `IntegrityError` 数据库失败）退出前均清理孤儿外部 blob，外部存储路径完整保留 `inline_data.display_name`。
    - `session_id=None` 时自动归入 `user:<filename>` 用户命名空间（`session_scope="__user__"`）。
    - `load_artifact` 自动识别 ADK rewind 墓碑（返回 `None`）并递归校验/解析同作用域内的 `artifact://` 引用。
 2. **外部 Blob Store 工厂**：`create_blob_store` / `create_artifact_service` 对缺失配置（如未设 `artifact_filesystem_root` / `artifact_s3_bucket` / `artifact_gcs_bucket`）或未知 backend 立即 fail-loud 抛出 `DomainError`，绝不静默回退。

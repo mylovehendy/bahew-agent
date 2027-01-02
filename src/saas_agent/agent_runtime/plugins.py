@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import aclosing, suppress
 import contextvars
 import copy
 from dataclasses import dataclass, field
@@ -26,7 +26,9 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 import uuid
 import weakref
 
-from opentelemetry import trace as otel_trace
+from opentelemetry import _logs as otel_logs, metrics as otel_metrics, trace as otel_trace
+from opentelemetry.sdk._logs import LoggerProvider as OtelSdkLoggerProvider
+from opentelemetry.sdk.metrics import MeterProvider as OtelSdkMeterProvider
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider as OtelSdkTracerProvider
 
 from ag_ui.core import (
@@ -78,7 +80,7 @@ from saas_agent.agent_runtime.prompt_reminders import VolatileReminderPlugin
 from saas_agent.agent_runtime.provider_tools import get_request_provider_tools
 from saas_agent.agent_runtime.safety_judge import LlmAsAJudgePlugin
 from saas_agent.config import get_settings
-from saas_agent.domain.exceptions import DomainError, QuotaExceededError
+from saas_agent.domain.exceptions import DomainError, PermissionDeniedError, QuotaExceededError
 
 logger = logging.getLogger(__name__)
 
@@ -153,16 +155,32 @@ class SaasAppSpanProcessor(SpanProcessor):
             span.set_attribute("gen_ai.conversation.id", ctx["conversation_id"])
 
 
-def install_otel_app_hooks(provider: Any = None) -> SaasAppSpanProcessor:
-    """Configure ADK OTel hooks idempotently with `SaasAppSpanProcessor` without private OTel internals."""
+def install_otel_app_hooks(
+    provider: Any = None,
+    *,
+    metric_readers: Optional[Sequence[Any]] = None,
+    log_record_processors: Optional[Sequence[Any]] = None,
+) -> SaasAppSpanProcessor:
+    """Configure ADK `OTelHooks` (traces, metrics, log records) idempotently without private OTel internals."""
+    import os
+
+    from google.adk.telemetry.setup import OTelHooks, maybe_set_otel_providers
+
     processor = SaasAppSpanProcessor()
+    extra_readers = list(metric_readers or ())
+    extra_log_procs = list(log_record_processors or ())
+
     if provider is None:
         current = otel_trace.get_tracer_provider()
         if not isinstance(current, OtelSdkTracerProvider):
-            from google.adk.telemetry.setup import OTelHooks, maybe_set_otel_providers
-
             maybe_set_otel_providers(
-                otel_hooks_to_setup=[OTelHooks(span_processors=[processor])]
+                otel_hooks_to_setup=[
+                    OTelHooks(
+                        span_processors=[processor],
+                        metric_readers=extra_readers,
+                        log_record_processors=extra_log_procs,
+                    )
+                ]
             )
             current = otel_trace.get_tracer_provider()
             if isinstance(current, OtelSdkTracerProvider):
@@ -172,6 +190,28 @@ def install_otel_app_hooks(provider: Any = None) -> SaasAppSpanProcessor:
                     pass
                 return processor
         provider = current
+
+    # Ensure metrics/log providers are also bootstrapped via ADK OTelHooks when requested or configured.
+    need_metrics = (
+        bool(extra_readers)
+        or bool((os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or "").strip())
+        or bool((os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip())
+    ) and not isinstance(otel_metrics.get_meter_provider(), OtelSdkMeterProvider)
+    need_logs = (
+        bool(extra_log_procs)
+        or bool((os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or "").strip())
+        or bool((os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip())
+    ) and not isinstance(otel_logs.get_logger_provider(), OtelSdkLoggerProvider)
+    if need_metrics or need_logs:
+        maybe_set_otel_providers(
+            otel_hooks_to_setup=[
+                OTelHooks(
+                    span_processors=[],
+                    metric_readers=extra_readers if need_metrics else [],
+                    log_record_processors=extra_log_procs if need_logs else [],
+                )
+            ]
+        )
 
     add_proc = getattr(provider, "add_span_processor", None)
     if callable(add_proc):
@@ -186,8 +226,6 @@ def install_otel_app_hooks(provider: Any = None) -> SaasAppSpanProcessor:
                 _ATTACHED_SPAN_PROVIDERS.add(provider)
             except TypeError:
                 pass
-        import os
-
         otlp_endpoint = (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
         if otlp_endpoint and not getattr(provider, "_saas_otlp_exporter_attached", False):
             try:
@@ -261,10 +299,12 @@ def normalize_tool_descriptions(llm_request: LlmRequest) -> int:
 
 
 def _parse_usage_metadata_counts(usage: Any) -> tuple[int, int, int, Optional[int], Optional[int]]:
-    """Extract normalized `(prompt, output_incl_reasoning, total, reasoning, cached)` counts."""
+    """Extract normalized `(prompt_incl_tool_use, output_incl_reasoning, total, reasoning, cached)` counts."""
     if usage is None:
         return 0, 0, 0, None, None
-    prompt_toks = int(getattr(usage, "prompt_token_count", 0) or 0)
+    prompt_toks = int(getattr(usage, "prompt_token_count", 0) or 0) + int(
+        getattr(usage, "tool_use_prompt_token_count", 0) or 0
+    )
     cand_toks = int(getattr(usage, "candidates_token_count", 0) or 0)
     thoughts_raw = getattr(usage, "thoughts_token_count", None)
     cached_raw = getattr(usage, "cached_content_token_count", None)
@@ -518,15 +558,37 @@ def _build_touched_files_section(
     )
 
 
+def _is_compaction_auth_event(event: ADKEvent) -> bool:
+    """Return True if an event is a credential request/response event that must not enter summaries."""
+    try:
+        from google.adk.flows.llm_flows.context._contents import _is_auth_event
+
+        return bool(_is_auth_event(event))
+    except Exception:
+        content = getattr(event, "content", None)
+        for part in getattr(content, "parts", None) or ():
+            fc = getattr(part, "function_call", None)
+            if fc is not None and getattr(fc, "name", None) == "adk_request_credential":
+                return True
+            fr = getattr(part, "function_response", None)
+            if fr is not None and getattr(fr, "name", None) == "adk_request_credential":
+                return True
+        return False
+
+
 def _format_compaction_history(events: Sequence[ADKEvent]) -> str:
     lines: list[str] = []
     for event in events:
+        if _is_compaction_auth_event(event):
+            continue
         content = getattr(event, "content", None)
         parts = getattr(content, "parts", None)
         if not parts:
             continue
         author = getattr(event, "author", "unknown")
         for part in parts:
+            if getattr(part, "thought", False):
+                continue
             if getattr(part, "text", None):
                 lines.append(f"{author}: {part.text}")
             elif getattr(part, "function_response", None) is not None:
@@ -779,13 +841,14 @@ class SaasLlmEventSummarizer(LlmEventSummarizer):
         )
         summary_content: Optional[types.Content] = None
         summary_usage_metadata = None
-        async for llm_response in self._llm.generate_content_async(
-            llm_request, stream=False
-        ):
-            if llm_response.content:
-                summary_content = llm_response.content
-                summary_usage_metadata = llm_response.usage_metadata
-                break
+        async with aclosing(
+            self._llm.generate_content_async(llm_request, stream=False)
+        ) as stream:
+            async for llm_response in stream:
+                if llm_response.content:
+                    summary_content = llm_response.content
+                    summary_usage_metadata = llm_response.usage_metadata
+                    break
         if summary_content is None:
             return None
         summary_content.role = "model"
@@ -822,7 +885,15 @@ class SaasLlmEventSummarizer(LlmEventSummarizer):
         model_label = self._model_name or getattr(self._llm, "model", "") or "-"
 
         if self._pre_compaction_memory_flush and observer is not None:
-            observer.spawn_pre_compaction_flush(events)
+            flush_events = [
+                ev
+                for idx, ev in enumerate(events)
+                if not (idx == 0 and _is_prior_anchored_summary_seed(ev))
+                and not bool(getattr(getattr(ev, "actions", None), "compaction", None))
+                and not _is_compaction_auth_event(ev)
+            ]
+            if flush_events:
+                observer.spawn_pre_compaction_flush(flush_events)
 
         if bridge is not None:
             await bridge.on_compaction_started(
@@ -926,6 +997,8 @@ class SaasLlmEventSummarizer(LlmEventSummarizer):
 class UsageMeteringPlugin(BasePlugin):
     """ADK Plugin that records real `LlmResponse.usage_metadata` across run_async & run_live."""
 
+    _MAX_COUNTED_LIVE_EVENT_IDS = 4096
+
     def __init__(
         self,
         name: str = "usage_metering_plugin",
@@ -933,8 +1006,15 @@ class UsageMeteringPlugin(BasePlugin):
     ) -> None:
         super().__init__(name=name)
         self.totals = totals if totals is not None else TokenUsageTotals()
-        self._counted_live_event_ids: set[str] = set()
+        self._counted_live_event_ids: dict[str, None] = {}
         self._llm_call_starts: dict[tuple[Optional[str], Optional[str]], list[float]] = {}
+        self._owned_compaction_token: Optional[contextvars.Token[Any]] = None
+
+    def _release_compaction_observer_token(self) -> None:
+        if self._owned_compaction_token is not None:
+            with suppress(ValueError, LookupError):
+                _COMPACTION_OBSERVER_CTX.reset(self._owned_compaction_token)
+            self._owned_compaction_token = None
 
     async def before_run_callback(
         self,
@@ -943,13 +1023,21 @@ class UsageMeteringPlugin(BasePlugin):
     ) -> Optional[types.Content]:
         del invocation_context
         if _COMPACTION_OBSERVER_CTX.get() is None:
-            _COMPACTION_OBSERVER_CTX.set(
+            self._owned_compaction_token = _COMPACTION_OBSERVER_CTX.set(
                 CompactionRuntimeObserver(
                     usage_totals=self.totals,
                     app_id=_OTEL_APP_CTX.get().get("app_id"),
                 )
             )
         return None
+
+    async def after_run_callback(
+        self,
+        *,
+        invocation_context: InvocationContext,
+    ) -> None:
+        del invocation_context
+        self._release_compaction_observer_token()
 
     async def before_model_callback(
         self,
@@ -962,6 +1050,29 @@ class UsageMeteringPlugin(BasePlugin):
         agent_name = getattr(getattr(inv_ctx, "agent", None), "name", None) if inv_ctx else None
         branch = getattr(inv_ctx, "branch", None) if inv_ctx else None
         self._llm_call_starts.setdefault((branch, agent_name), []).append(time.perf_counter())
+        return None
+
+    async def on_model_error_callback(
+        self,
+        *,
+        callback_context: CallbackContext,
+        llm_request: LlmRequest,
+        error: Exception,
+    ) -> Optional[LlmResponse]:
+        del llm_request
+        inv_ctx = getattr(callback_context, "_invocation_context", None)
+        agent_name = getattr(getattr(inv_ctx, "agent", None), "name", None) if inv_ctx else None
+        branch = getattr(inv_ctx, "branch", None) if inv_ctx else None
+        starts = self._llm_call_starts.get((branch, agent_name))
+        if starts:
+            starts.pop(0)
+            if not starts:
+                self._llm_call_starts.pop((branch, agent_name), None)
+        _record_otel_plugin_error(
+            scope="model",
+            error=error,
+            agent_name=agent_name,
+        )
         return None
 
     def _accumulate_usage_metadata(
@@ -989,15 +1100,18 @@ class UsageMeteringPlugin(BasePlugin):
         branch = getattr(inv_ctx, "branch", None) if inv_ctx else None
         starts = self._llm_call_starts.get((branch, agent_name))
         duration_ms = round((time.perf_counter() - starts.pop(0)) * 1000.0, 1) if starts else None
+        if starts is not None and not starts:
+            self._llm_call_starts.pop((branch, agent_name), None)
         usage = getattr(llm_response, "usage_metadata", None)
         cache_write_toks = _extract_cache_write_token_count(llm_response, usage)
         self._accumulate_usage_metadata(usage, cache_write_tokens=cache_write_toks)
         if usage is not None or duration_ms is not None:
-            p_toks = int(getattr(usage, "prompt_token_count", 0) or 0) if usage else 0
+            p_toks, out_toks, t_toks, r_toks_opt, cached_toks_opt = (
+                _parse_usage_metadata_counts(usage)
+            )
             c_toks = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else 0
-            r_toks = int(getattr(usage, "thoughts_token_count", 0) or 0) if usage else 0
-            cached_toks = int(getattr(usage, "cached_content_token_count", 0) or 0) if usage else 0
-            t_toks = int(getattr(usage, "total_token_count", 0) or 0) if usage else 0
+            r_toks = int(r_toks_opt or 0)
+            cached_toks = int(cached_toks_opt or 0)
             model_ver = getattr(llm_response, "model_version", None) or "-"
             logger.info(
                 "LLM call completed agent=%s branch=%s model=%s duration_ms=%s prompt_tokens=%d cached_tokens=%d output_tokens=%d reasoning_tokens=%d total_tokens=%d",
@@ -1019,9 +1133,14 @@ class UsageMeteringPlugin(BasePlugin):
                 span.set_attribute("saas.llm.last_cached_tokens", cached_toks)
                 if cache_write_toks is not None:
                     span.set_attribute("saas.llm.last_cache_write_tokens", cache_write_toks)
+                    span.set_attribute("gen_ai.usage.cache_creation.input_tokens", cache_write_toks)
+                if cached_toks_opt is not None:
+                    span.set_attribute("gen_ai.usage.cache_read.input_tokens", cached_toks_opt)
+                if r_toks_opt is not None:
+                    span.set_attribute("gen_ai.usage.reasoning_output_tokens", r_toks_opt)
                 span.set_attribute("saas.llm.last_reasoning_tokens", r_toks)
                 span.set_attribute("gen_ai.usage.input_tokens", p_toks)
-                span.set_attribute("gen_ai.usage.output_tokens", c_toks + r_toks)
+                span.set_attribute("gen_ai.usage.output_tokens", out_toks)
         meta = getattr(llm_response, "custom_metadata", None)
         if isinstance(meta, dict) and isinstance(meta.get("provider_tool_usage"), dict):
             for k, v in meta["provider_tool_usage"].items():
@@ -1048,7 +1167,9 @@ class UsageMeteringPlugin(BasePlugin):
         ev_id = str(getattr(event, "id", "") or id(event))
         if ev_id in self._counted_live_event_ids:
             return None
-        self._counted_live_event_ids.add(ev_id)
+        if len(self._counted_live_event_ids) >= self._MAX_COUNTED_LIVE_EVENT_IDS:
+            self._counted_live_event_ids.pop(next(iter(self._counted_live_event_ids)), None)
+        self._counted_live_event_ids[ev_id] = None
         self._accumulate_usage_metadata(
             usage,
             cache_write_tokens=_extract_cache_write_token_count(event, usage),
@@ -1075,6 +1196,7 @@ class UsageMeteringPlugin(BasePlugin):
         invocation_context: InvocationContext,
         error: Exception,
     ) -> None:
+        self._release_compaction_observer_token()
         _record_otel_plugin_error(
             scope="run",
             error=error,
@@ -2156,6 +2278,20 @@ class AppToolPolicyPlugin(BasePlugin):
 PluginFactory = Callable[[dict[str, Any]], BasePlugin]
 
 
+class SaasLoggingPlugin(LoggingPlugin):
+    """Structured logger-backed variant of ADK `LoggingPlugin` (no ANSI stdout `print()`)."""
+
+    def _log(self, message: str) -> None:
+        ctx = _OTEL_APP_CTX.get()
+        logger.info(
+            "[%s] app=%s run=%s %s",
+            self.name,
+            ctx.get("app_id", "-"),
+            ctx.get("run_id", "-"),
+            message,
+        )
+
+
 def _build_logging_plugin(cfg: dict[str, Any]) -> BasePlugin:
     name = str(cfg.get("name") or "logging_plugin")
     kwargs: dict[str, Any] = {"name": name}
@@ -2183,7 +2319,7 @@ def _build_logging_plugin(cfg: dict[str, Any]) -> BasePlugin:
                 if int_val < 0:
                     raise DomainError(f"LoggingPlugin.{key} must be non-negative")
                 kwargs[key] = int_val
-    return LoggingPlugin(**kwargs)
+    return SaasLoggingPlugin(**kwargs)
 
 
 def _build_context_filter_plugin(cfg: dict[str, Any]) -> BasePlugin:
@@ -2829,6 +2965,8 @@ PLUGIN_FACTORY_REGISTRY: dict[str, PluginFactory] = {
     "environment_simulation": _build_environment_simulation_plugin,
     "environmentsimulation": _build_environment_simulation_plugin,
     "environmentsimulationplugin": _build_environment_simulation_plugin,
+    "agent_simulator": _build_environment_simulation_plugin,
+    "agentsimulatorplugin": _build_environment_simulation_plugin,
     "force_escalation": _build_force_escalation_plugin,
     "forceescalation": _build_force_escalation_plugin,
     "forceescalationplugin": _build_force_escalation_plugin,
@@ -2861,6 +2999,52 @@ def register_plugin_factory(plugin_type: str, factory: PluginFactory) -> None:
     PLUGIN_FACTORY_REGISTRY[key] = factory
 
 
+UNSAFE_HOST_PLUGIN_TYPES: frozenset[str] = frozenset(
+    {
+        "debug_logging",
+        "debugloggingplugin",
+        "auto_tracing",
+        "autotracingplugin",
+        "recordings",
+        "recordingsplugin",
+        "replay",
+        "replayplugin",
+    }
+)
+
+
+def extract_plugin_spec_type(spec: Any) -> Optional[str]:
+    """Extract normalized plugin type key from a string or dict plugin spec."""
+    if isinstance(spec, str):
+        key = spec.strip().lower()
+        return key or None
+    if isinstance(spec, dict):
+        if spec.get("enabled") is False:
+            return None
+        raw_type = spec.get("type") or spec.get("plugin") or spec.get("name")
+        if not raw_type:
+            return None
+        key = str(raw_type).strip().lower()
+        return key or None
+    return None
+
+
+def validate_tenant_plugin_specs(
+    specs: Sequence[Any],
+    *,
+    allow_unsafe_host_plugins: bool = False,
+) -> None:
+    """Reject host-filesystem or process-global monkey-patching plugins in tenant configs."""
+    if allow_unsafe_host_plugins:
+        return
+    for spec in specs:
+        ptype = extract_plugin_spec_type(spec)
+        if ptype in UNSAFE_HOST_PLUGIN_TYPES:
+            raise PermissionDeniedError(
+                f"Plugin '{ptype}' is disabled for multi-tenant safety"
+            )
+
+
 def build_plugin_from_spec(spec: str | dict[str, Any] | BasePlugin) -> BasePlugin:
     """Instantiate a native ADK `BasePlugin` from a string key, config dict, or instance."""
     if isinstance(spec, BasePlugin):
@@ -2882,6 +3066,11 @@ def build_plugin_from_spec(spec: str | dict[str, Any] | BasePlugin) -> BasePlugi
                 cfg.setdefault(k, v)
     else:
         raise DomainError(f"Unsupported plugin specification type: {type(spec).__name__}")
+
+    if plugin_type in UNSAFE_HOST_PLUGIN_TYPES and get_settings().is_production:
+        raise PermissionDeniedError(
+            f"Plugin '{plugin_type}' is disabled for multi-tenant safety in production"
+        )
 
     factory = PLUGIN_FACTORY_REGISTRY.get(plugin_type)
     if factory is None:

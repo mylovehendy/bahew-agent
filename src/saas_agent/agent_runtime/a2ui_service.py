@@ -2602,27 +2602,6 @@ class SaasA2UISubAgentTool(A2UISubAgentTool):
                             ],
                         }
                     else:
-                        attempt_tool_call_id = f"a2ui-render-{uuid.uuid4().hex[:8]}"
-                        await self._emit_event(
-                            ToolCallStartEvent(
-                                type=EventType.TOOL_CALL_START,
-                                tool_call_id=attempt_tool_call_id,
-                                tool_call_name="render_a2ui",
-                            )
-                        )
-                        await self._emit_event(
-                            ToolCallArgsEvent(
-                                type=EventType.TOOL_CALL_ARGS,
-                                tool_call_id=attempt_tool_call_id,
-                                delta=json.dumps(generated_args),
-                            )
-                        )
-                        await self._emit_event(
-                            ToolCallEndEvent(
-                                type=EventType.TOOL_CALL_END,
-                                tool_call_id=attempt_tool_call_id,
-                            )
-                        )
                         raw_comps = generated_args.get("components")
                         raw_data = generated_args.get("data")
                         if protocol == ProtocolVersion.V1_0:
@@ -2671,6 +2650,27 @@ class SaasA2UISubAgentTool(A2UISubAgentTool):
 
                     if validation_res["valid"]:
                         assert generated_args is not None
+                        render_tool_call_id = f"a2ui-render-{activity_key}"
+                        await self._emit_event(
+                            ToolCallStartEvent(
+                                type=EventType.TOOL_CALL_START,
+                                tool_call_id=render_tool_call_id,
+                                tool_call_name="render_a2ui",
+                            )
+                        )
+                        await self._emit_event(
+                            ToolCallArgsEvent(
+                                type=EventType.TOOL_CALL_ARGS,
+                                tool_call_id=render_tool_call_id,
+                                delta=json.dumps(generated_args),
+                            )
+                        )
+                        await self._emit_event(
+                            ToolCallEndEvent(
+                                type=EventType.TOOL_CALL_END,
+                                tool_call_id=render_tool_call_id,
+                            )
+                        )
                         envelope = _versioned_envelope(
                             version,
                             args=generated_args,

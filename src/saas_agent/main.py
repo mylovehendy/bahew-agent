@@ -8,6 +8,13 @@ from typing import Optional
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from google.adk.errors._invocation_not_found_error import InvocationNotFoundError
+from google.adk.errors._session_persistence_error import SessionPersistenceError
+from google.adk.errors._stale_session_error import StaleSessionError
+from google.adk.errors.already_exists_error import AlreadyExistsError
+from google.adk.errors.input_validation_error import InputValidationError
+from google.adk.errors.not_found_error import NotFoundError
+from google.adk.errors.session_not_found_error import SessionNotFoundError
 
 from saas_agent.agent_runtime.artifact_service import create_artifact_service, create_blob_store
 from saas_agent.agent_runtime.credential_service import PostgresCredentialService
@@ -429,9 +436,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await db_manager.close()
 
 
+def configure_adk_feature_defaults() -> None:
+    """Enable safe ADK runtime feature defaults unless explicitly overridden or disabled."""
+    from google.adk.features import FeatureName, override_feature_enabled
+    from google.adk.features._feature_registry import _FEATURE_OVERRIDES
+    from google.adk.utils.env_utils import is_env_enabled
+
+    if (
+        FeatureName.FUNCTION_TOOL_ARG_VALIDATION not in _FEATURE_OVERRIDES
+        and not is_env_enabled("ADK_DISABLE_FUNCTION_TOOL_ARG_VALIDATION")
+    ):
+        override_feature_enabled(FeatureName.FUNCTION_TOOL_ARG_VALIDATION, True)
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or get_settings()
     configure_structured_logging(cfg)
+    configure_adk_feature_defaults()
     app = FastAPI(
         title=cfg.app_name,
         version="0.1.0",
@@ -505,6 +526,37 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             content={"error": {"code": exc.code, "message": exc.message}},
         )
 
+    @app.exception_handler(AlreadyExistsError)
+    @app.exception_handler(StaleSessionError)
+    async def _handle_adk_session_conflict(_req: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"error": {"code": "ADK_SESSION_CONFLICT", "message": str(exc)}},
+        )
+
+    @app.exception_handler(NotFoundError)
+    @app.exception_handler(SessionNotFoundError)
+    @app.exception_handler(InvocationNotFoundError)
+    async def _handle_adk_not_found(_req: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": {"code": "ADK_RESOURCE_NOT_FOUND", "message": str(exc)}},
+        )
+
+    @app.exception_handler(InputValidationError)
+    async def _handle_adk_input_validation(_req: Request, exc: InputValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"error": {"code": "ADK_INPUT_VALIDATION_ERROR", "message": str(exc)}},
+        )
+
+    @app.exception_handler(SessionPersistenceError)
+    async def _handle_adk_persistence_error(_req: Request, exc: SessionPersistenceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": {"code": "ADK_SESSION_PERSISTENCE_ERROR", "message": str(exc)}},
+        )
+
     @app.exception_handler(DomainError)
     async def _handle_domain(_req: Request, exc: DomainError) -> JSONResponse:
         return JSONResponse(
@@ -554,6 +606,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 return JSONResponse(
                     status_code=cur.status_code,
                     content={"error": {"code": cur.code, "message": cur.message}},
+                )
+            if isinstance(cur, (AlreadyExistsError, StaleSessionError)):
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={"error": {"code": "ADK_SESSION_CONFLICT", "message": str(cur)}},
+                )
+            if isinstance(cur, (NotFoundError, SessionNotFoundError, InvocationNotFoundError)):
+                return JSONResponse(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": {"code": "ADK_RESOURCE_NOT_FOUND", "message": str(cur)}},
+                )
+            if isinstance(cur, InputValidationError):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"error": {"code": "ADK_INPUT_VALIDATION_ERROR", "message": str(cur)}},
+                )
+            if isinstance(cur, SessionPersistenceError):
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"error": {"code": "ADK_SESSION_PERSISTENCE_ERROR", "message": str(cur)}},
                 )
             if isinstance(cur, DomainError):
                 return JSONResponse(

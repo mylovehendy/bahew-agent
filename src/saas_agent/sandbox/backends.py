@@ -414,13 +414,15 @@ class GenericBaseEnvironmentAdapter(SandboxBackendAdapter):
         return (
             getattr(self._env, "sandbox_name", None)
             or getattr(self._env, "sandbox_id", None)
+            or getattr(getattr(self._env, "_sandbox", None), "id", None)
             or self._external_id_prefix
         )
 
     @property
     @override
     def working_dir(self) -> Path:
-        return self._env.working_dir or Path("/workspace")
+        fallback = Path("/workspaces") if self.backend_type == "daytona" else Path("/workspace")
+        return self._env.working_dir or fallback
 
     @override
     async def start_or_attach(
@@ -511,11 +513,31 @@ def _build_daytona_adapter(
         from google.adk.integrations.daytona._daytona_environment import DaytonaEnvironment
     except ImportError as exc:
         raise DomainError("DaytonaEnvironment requires optional dependency 'daytona'.") from exc
+    api_url = env_spec.get("api_url")
+    if isinstance(api_url, str) and api_url.strip():
+        from saas_agent.agent_runtime.mcp_skills import (
+            resolve_effective_allow_private,
+            validate_remote_url,
+        )
+
+        cfg = _extra.get("settings") or get_settings()
+        server_allow_private = bool(
+            getattr(cfg, "allow_private_mcp_urls", False)
+            or not getattr(cfg, "is_production", False)
+        )
+        api_url = validate_remote_url(
+            api_url,
+            allow_private=resolve_effective_allow_private(
+                env_spec,
+                server_allow_private=server_allow_private,
+                default_when_allowed=False,
+            ),
+        )
     env = DaytonaEnvironment(
         image=env_spec.get("image"),
         timeout=policy.ttl_seconds,
         api_key=env_spec.get("api_key"),
-        api_url=env_spec.get("api_url"),
+        api_url=api_url,
         env_vars=dict(env_spec.get("env_vars") or {}) or None,
     )
     return GenericBaseEnvironmentAdapter(backend_type="daytona", environment=env)
@@ -535,13 +557,15 @@ def _build_opensandbox_adapter(
         raise DomainError(
             "OpenSandboxEnvironment requires optional dependency 'opensandbox'."
         ) from exc
-    env = OpenSandboxEnvironment(
-        image=env_spec.get("image"),
-        snapshot_id=env_spec.get("snapshot_id"),
-        sandbox_id=env_spec.get("sandbox_id"),
-        timeout=max(60, policy.ttl_seconds),
-        env_vars=dict(env_spec.get("env_vars") or {}) or None,
-    )
+    if env_spec.get("sandbox_id"):
+        env = OpenSandboxEnvironment(sandbox_id=str(env_spec["sandbox_id"]))
+    else:
+        env = OpenSandboxEnvironment(
+            image=env_spec.get("image"),
+            snapshot_id=env_spec.get("snapshot_id"),
+            timeout=max(60, policy.ttl_seconds),
+            env_vars=dict(env_spec.get("env_vars") or {}) or None,
+        )
     return GenericBaseEnvironmentAdapter(backend_type="opensandbox", environment=env)
 
 

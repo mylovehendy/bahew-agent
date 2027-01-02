@@ -26,6 +26,7 @@ from ag_ui_adk.session_manager import (
     THREAD_ID_STATE_KEY,
     USER_ID_STATE_KEY,
 )
+from google.adk.errors.already_exists_error import AlreadyExistsError
 from google.adk.events.event import Event as ADKEvent
 from google.adk.sessions.base_session_service import (
     BaseSessionService,
@@ -117,12 +118,20 @@ class GuardedSessionServiceProxy(BaseSessionService):
             )
             if existing is not None:
                 return existing
-            return await self._delegate.create_session(
-                app_name=app_name,
-                user_id=user_id,
-                state=state or {},
-                session_id=target_sid,
-            )
+            try:
+                return await self._delegate.create_session(
+                    app_name=app_name,
+                    user_id=user_id,
+                    state=state or {},
+                    session_id=target_sid,
+                )
+            except AlreadyExistsError:
+                refetched = await self._delegate.get_session(
+                    app_name=app_name, user_id=user_id, session_id=target_sid
+                )
+                if refetched is not None:
+                    return refetched
+                raise
 
         return await retry_on_disconnect(_op, base_delay=self._retry_base_delay)
 
@@ -177,10 +186,8 @@ class GuardedSessionServiceProxy(BaseSessionService):
             user_id=session.user_id,
             session_id=session.id,
         )
-        return await retry_on_disconnect(
-            lambda: self._delegate.append_event(session=session, event=event),
-            base_delay=self._retry_base_delay,
-        )
+        # Non-idempotent write: do NOT wrap in retry_on_disconnect.
+        return await self._delegate.append_event(session=session, event=event)
 
     async def append_events(
         self, session: ADKSession, events: list[ADKEvent]
@@ -190,10 +197,8 @@ class GuardedSessionServiceProxy(BaseSessionService):
             user_id=session.user_id,
             session_id=session.id,
         )
-        return await retry_on_disconnect(
-            lambda: self._delegate.append_events(session=session, events=events),
-            base_delay=self._retry_base_delay,
-        )
+        # Non-idempotent write: do NOT wrap in retry_on_disconnect.
+        return await self._delegate.append_events(session=session, events=events)
 
     async def get_user_state(
         self,
@@ -319,17 +324,28 @@ class _AppScopedSessionProxy(BaseSessionService):
         self, session: ADKSession, event: ADKEvent
     ) -> ADKEvent:
         self._normalize_scope(session.app_name, session.user_id)
-        return await retry_on_disconnect(
-            lambda: self._delegate.append_event(session=session, event=event),
-            base_delay=self._retry_base_delay,
-        )
+        # Non-idempotent write: do NOT wrap in retry_on_disconnect.
+        return await self._delegate.append_event(session=session, event=event)
 
     async def append_events(
         self, session: ADKSession, events: list[ADKEvent]
     ) -> list[ADKEvent]:
         self._normalize_scope(session.app_name, session.user_id)
+        # Non-idempotent write: do NOT wrap in retry_on_disconnect.
+        return await self._delegate.append_events(session=session, events=events)
+
+    async def get_user_state(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+    ) -> dict[str, Any]:
+        scoped_uid = self._normalize_scope(app_name, user_id)
         return await retry_on_disconnect(
-            lambda: self._delegate.append_events(session=session, events=events),
+            lambda: self._delegate.get_user_state(
+                app_name=app_name,
+                user_id=scoped_uid,
+            ),
             base_delay=self._retry_base_delay,
         )
 
@@ -513,20 +529,32 @@ class AppScopedSessionAdapter:
                 )
             )
             if adk_sess is None:
-                await retry_on_disconnect(
-                    lambda: self.adk_db_service.create_session(
-                        app_name=binding.adk_app_name,
-                        user_id=binding.adk_user_id,
-                        session_id=binding.adk_session_id,
-                        state={
-                            "app_id": str(app_id),
-                            "conversation_id": str(conversation_id),
-                            THREAD_ID_STATE_KEY: binding.adk_session_id,
-                            APP_NAME_STATE_KEY: binding.adk_app_name,
-                            USER_ID_STATE_KEY: binding.adk_user_id,
-                        },
-                    )
-                )
+                async def _create_or_refetch() -> ADKSession:
+                    try:
+                        return await self.adk_db_service.create_session(
+                            app_name=binding.adk_app_name,
+                            user_id=binding.adk_user_id,
+                            session_id=binding.adk_session_id,
+                            state={
+                                "app_id": str(app_id),
+                                "conversation_id": str(conversation_id),
+                                THREAD_ID_STATE_KEY: binding.adk_session_id,
+                                APP_NAME_STATE_KEY: binding.adk_app_name,
+                                USER_ID_STATE_KEY: binding.adk_user_id,
+                            },
+                        )
+                    except AlreadyExistsError:
+                        existing = await self.adk_db_service.get_session(
+                            app_name=binding.adk_app_name,
+                            user_id=binding.adk_user_id,
+                            session_id=binding.adk_session_id,
+                            config=GetSessionConfig(num_recent_events=0),
+                        )
+                        if existing is not None:
+                            return existing
+                        raise
+
+                await retry_on_disconnect(_create_or_refetch)
             return binding
 
         # Create a new ADK session (either initial or rotated)

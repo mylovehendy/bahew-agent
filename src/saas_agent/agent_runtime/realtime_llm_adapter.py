@@ -505,22 +505,74 @@ class OpenAIRealtimeConnection(BaseLlmConnection):
                 in_toks = int(usage_raw.get("input_tokens") or 0)
                 out_toks = int(usage_raw.get("output_tokens") or 0)
                 tot_toks = int(usage_raw.get("total_tokens") or (in_toks + out_toks))
-                usage_meta = types.GenerateContentResponseUsageMetadata(
-                    prompt_token_count=in_toks,
-                    candidates_token_count=out_toks,
-                    total_token_count=tot_toks,
+                in_details = (
+                    usage_raw.get("input_token_details")
+                    if isinstance(usage_raw.get("input_token_details"), dict)
+                    else {}
                 )
+                out_details = (
+                    usage_raw.get("output_token_details")
+                    if isinstance(usage_raw.get("output_token_details"), dict)
+                    else {}
+                )
+                cached_raw = in_details.get("cached_tokens")
+                reasoning_raw = out_details.get("reasoning_tokens")
+                cached_toks = int(cached_raw) if cached_raw is not None else None
+                reasoning_toks = int(reasoning_raw) if reasoning_raw is not None else None
+                # Avoid double-counting reasoning tokens in _parse_usage_metadata_counts().
+                cand_toks = (
+                    max(0, out_toks - reasoning_toks)
+                    if reasoning_toks is not None and out_toks >= reasoning_toks
+                    else out_toks
+                )
+                usage_kwargs: dict[str, Any] = {
+                    "prompt_token_count": in_toks,
+                    "candidates_token_count": cand_toks,
+                    "total_token_count": tot_toks,
+                }
+                if cached_toks is not None:
+                    usage_kwargs["cached_content_token_count"] = cached_toks
+                if reasoning_toks is not None:
+                    usage_kwargs["thoughts_token_count"] = reasoning_toks
+                usage_meta = types.GenerateContentResponseUsageMetadata(**usage_kwargs)
             status = resp_obj.get("status")
+            status_details = (
+                resp_obj.get("status_details")
+                if isinstance(resp_obj.get("status_details"), dict)
+                else {}
+            )
             if status == "failed":
                 err_info = (
-                    (resp_obj.get("status_details") or {}).get("error")
-                    if isinstance(resp_obj.get("status_details"), dict)
-                    else None
-                ) or {}
+                    status_details.get("error")
+                    if isinstance(status_details.get("error"), dict)
+                    else {}
+                )
                 out.append(
                     LlmResponse(
                         error_code=str(err_info.get("code") or "REALTIME_RESPONSE_FAILED"),
                         error_message=str(err_info.get("message") or "Realtime response failed"),
+                        turn_complete=True,
+                        usage_metadata=usage_meta,
+                    )
+                )
+            elif status == "cancelled":
+                out.append(
+                    LlmResponse(
+                        interrupted=True,
+                        turn_complete=True,
+                        usage_metadata=usage_meta,
+                    )
+                )
+            elif status == "incomplete":
+                reason = str(status_details.get("reason") or "").strip().lower()
+                finish_reason = None
+                if reason == "max_output_tokens":
+                    finish_reason = types.FinishReason.MAX_TOKENS
+                elif reason == "content_filter":
+                    finish_reason = types.FinishReason.SAFETY
+                out.append(
+                    LlmResponse(
+                        finish_reason=finish_reason,
                         turn_complete=True,
                         usage_metadata=usage_meta,
                     )
@@ -635,7 +687,7 @@ class OpenAIRealtimeConnection(BaseLlmConnection):
                 output_str = (
                     fr.response
                     if isinstance(fr.response, str)
-                    else json.dumps(fr.response, ensure_ascii=False)
+                    else json.dumps(fr.response, ensure_ascii=False, default=str)
                 )
                 await self._send_json(
                     {
@@ -710,9 +762,7 @@ class OpenAIRealtimeConnection(BaseLlmConnection):
                     }
                 )
             return
-        if isinstance(blob, types.ActivityEnd) or (
-            isinstance(blob, types.LiveClientRealtimeInput) and blob.audio_stream_end
-        ):
+        if isinstance(blob, types.ActivityEnd):
             if self._audio_buffer_bytes <= 0:
                 return
             self._audio_buffer_bytes = 0
@@ -730,6 +780,38 @@ class OpenAIRealtimeConnection(BaseLlmConnection):
                     }
                 )
             return
+        if isinstance(blob, types.LiveClientRealtimeInput):
+            if blob.audio_stream_end:
+                if self._audio_buffer_bytes <= 0:
+                    return
+                self._audio_buffer_bytes = 0
+                await self._send_json(
+                    {
+                        "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+                        "type": "input_audio_buffer.commit",
+                    }
+                )
+                if self._effective_turn_detection is None:
+                    await self._send_json(
+                        {
+                            "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+                            "type": "response.create",
+                        }
+                    )
+                return
+            if blob.text:
+                await self._send_content_impl(
+                    types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=str(blob.text))],
+                    ),
+                    trigger_response=True,
+                )
+                return
+            media_blob = blob.audio or blob.video
+            if media_blob is None:
+                return
+            blob = media_blob
 
         data = getattr(blob, "data", None)
         mime = str(getattr(blob, "mime_type", None) or "")

@@ -211,13 +211,32 @@ class PostgresArtifactService(BaseArtifactService):
         return f"{app_id}/{safe_app}/{safe_user}/{safe_sess}/{safe_file}_{file_hash}/v{version}.bin"
 
     @staticmethod
+    def _validate_filename(filename: str) -> None:
+        if not isinstance(filename, str) or not filename.strip():
+            raise InputValidationError("Artifact filename must not be empty.")
+        if "\x00" in filename:
+            raise InputValidationError("Artifact filename must not contain null bytes.")
+        if filename.startswith(("/", "\\")):
+            raise InputValidationError("Artifact filename must not start with a path separator.")
+        if "/versions/" in filename:
+            raise InputValidationError("Artifact filename must not contain '/versions/'.")
+        normalized = filename.replace("\\", "/")
+        if ".." in normalized.split("/"):
+            raise InputValidationError("Artifact filename must not contain '..' path segments.")
+        if filename.startswith("user:") and not filename[len("user:") :].strip():
+            raise InputValidationError("User-scoped artifact filename must not be empty.")
+
+    @classmethod
     def _resolve_scope_and_filename(
-        filename: str, session_id: str | None
+        cls, filename: str, session_id: str | None
     ) -> tuple[str, str]:
+        cls._validate_filename(filename)
         if filename.startswith("user:"):
             return _USER_SCOPE_SENTINEL, filename
         if session_id is None:
             return _USER_SCOPE_SENTINEL, f"user:{filename}"
+        if session_id == _USER_SCOPE_SENTINEL:
+            raise InputValidationError("Reserved session_id '__user__' is not allowed.")
         artifact_util.validate_path_segment(session_id, "session_id")
         return session_id, filename
 
@@ -242,10 +261,14 @@ class PostgresArtifactService(BaseArtifactService):
 
         mime_type: Optional[str] = None
         if part.inline_data is not None:
+            if part.inline_data.data is None:
+                raise InputValidationError("Artifact inline_data.data must not be None.")
             mime_type = part.inline_data.mime_type
         elif part.text is not None:
             mime_type = "text/plain"
         elif (file_data := part.file_data) is not None:
+            if not (file_data.file_uri or "").strip():
+                raise InputValidationError("Artifact file_data.file_uri must not be empty.")
             if artifact_util.is_artifact_ref(part):
                 parsed_uri = artifact_util.parse_artifact_uri(file_data.file_uri or "")
                 if not parsed_uri:
@@ -312,6 +335,8 @@ class PostgresArtifactService(BaseArtifactService):
                             "mime_type": mime_type or "application/octet-stream",
                             "size_bytes": len(part.inline_data.data),
                         }
+                        if part.inline_data.display_name is not None:
+                            part_payload["display_name"] = part.inline_data.display_name
                     else:
                         part_payload = part.model_dump(mode="json", exclude_none=True)
                         if session_scope == _USER_SCOPE_SENTINEL:
@@ -349,6 +374,13 @@ class PostgresArtifactService(BaseArtifactService):
                         pass
                 if attempt + 1 >= max_attempts:
                     raise
+            except Exception:
+                if blob_key is not None and self._blob_store is not None:
+                    try:
+                        await self._blob_store.delete_bytes(key=blob_key)
+                    except Exception:
+                        pass
+                raise
         raise DomainError("Failed to save artifact after concurrent version retries.")
 
     @override
@@ -415,6 +447,7 @@ class PostgresArtifactService(BaseArtifactService):
                     inline_data=types.Blob(
                         data=blob_data,
                         mime_type=str(payload.get("mime_type") or "application/octet-stream"),
+                        display_name=payload.get("display_name"),
                     )
                 )
             else:
@@ -448,9 +481,14 @@ class PostgresArtifactService(BaseArtifactService):
         user_id: str,
         session_id: str | None = None,
     ) -> list[str]:
+        artifact_util.validate_path_segment(app_name, "app_name")
+        artifact_util.validate_path_segment(user_id, "user_id")
         app_id, _ = _parse_adk_scope(app_name, user_id)
         scopes = [_USER_SCOPE_SENTINEL]
-        if session_id:
+        if session_id is not None:
+            if session_id == _USER_SCOPE_SENTINEL:
+                raise InputValidationError("Reserved session_id '__user__' is not allowed.")
+            artifact_util.validate_path_segment(session_id, "session_id")
             scopes.append(session_id)
 
         async with self._db.session(app_id=app_id) as db_session:

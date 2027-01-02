@@ -188,6 +188,10 @@ def redact_secret_values(text: str, secret_values: Sequence[str]) -> str:
     return redacted
 
 
+class SandboxPolicyViolationError(PermissionDeniedError, ValueError):
+    """Sandbox policy violation inheriting both PermissionDeniedError (HTTP 403) and ValueError (ADK file tools)."""
+
+
 @dataclass(frozen=True)
 class SandboxSecurityPolicy:
     """Effective sandbox execution policy resolved from server Settings + app/agent spec."""
@@ -267,7 +271,7 @@ class SandboxSecurityPolicy:
 
         raw = os.fspath(path)
         if "\x00" in raw:
-            raise PermissionDeniedError("Invalid NUL byte in sandbox file path")
+            raise SandboxPolicyViolationError("Invalid NUL byte in sandbox file path")
 
         wd_str = os.fspath(working_dir)
         is_windows_wd = len(wd_str) >= 2 and wd_str[1] == ":" and wd_str[0].isalpha()
@@ -282,7 +286,7 @@ class SandboxSecurityPolicy:
                 try:
                     resolved_win.relative_to(base_win)
                 except ValueError as exc:
-                    raise PermissionDeniedError(
+                    raise SandboxPolicyViolationError(
                         f"Sandbox path '{raw}' escapes working directory '{base_win}'"
                     ) from exc
             return str(resolved_win)
@@ -304,7 +308,7 @@ class SandboxSecurityPolicy:
                 if len(norm_parts) > 1:
                     norm_parts.pop()
                 elif not norm_parts:
-                    raise PermissionDeniedError(
+                    raise SandboxPolicyViolationError(
                         f"Sandbox path '{raw}' escapes working directory"
                     )
                 continue
@@ -314,7 +318,7 @@ class SandboxSecurityPolicy:
         if self.restrict_to_working_dir:
             base_norm = PurePosixPath(os.path.normpath(str(base)).replace("\\", "/"))
             if normalized != base_norm and base_norm not in normalized.parents:
-                raise PermissionDeniedError(
+                raise SandboxPolicyViolationError(
                     f"Sandbox path '{raw}' escapes working directory '{base_norm}'"
                 )
         return str(normalized)

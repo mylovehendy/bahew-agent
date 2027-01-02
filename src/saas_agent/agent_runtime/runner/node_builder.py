@@ -12,6 +12,7 @@ from google.adk.integrations.openai._openai_common import is_reasoning_model
 from google.adk.planners import BasePlanner, BuiltInPlanner, PlanReActPlanner
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.load_memory_tool import load_memory_tool
 from google.adk.tools.preload_memory_tool import preload_memory_tool
@@ -35,6 +36,7 @@ from saas_agent.agent_runtime.mcp_skills import (
     _parse_auth_scheme_and_credential,
     build_mcp_connection_params,
     build_remote_mcp_server,
+    extract_auth_scheme_urls,
     resolve_code_executor,
     resolve_skill_code_executor,
     resolve_skills_and_mcp_tools,
@@ -97,6 +99,44 @@ def _resolve_planner(raw_planner: Any) -> Optional[BasePlanner]:
 
 
 
+class _ConfirmingToolsetProxy(BaseToolset):
+    """Wraps a `BaseToolset` to apply `require_confirmation_tools` without mutating pooled instances."""
+
+    def __init__(self, wrapped: BaseToolset, targets: frozenset[str]) -> None:
+        super().__init__(
+            tool_filter=getattr(wrapped, "tool_filter", None),
+            tool_name_prefix=getattr(wrapped, "tool_name_prefix", None),
+        )
+        self._wrapped = wrapped
+        self._targets = targets
+
+    async def get_tools(self, readonly_context: Any = None) -> list[BaseTool]:
+        raw_tools = await self._wrapped.get_tools(readonly_context)
+        result: list[BaseTool] = []
+        for t in raw_tools:
+            if getattr(t, "name", None) in self._targets:
+                cloned = copy.copy(t)
+                if isinstance(cloned, FunctionTool):
+                    cloned._require_confirmation = True
+                else:
+                    async def _req_confirm(_args: dict[str, Any], _ctx: Any = None) -> bool:
+                        return True
+
+                    cloned.check_require_confirmation = _req_confirm
+                result.append(cloned)
+            else:
+                result.append(t)
+        return result
+
+    async def process_llm_request(self, *, tool_context: Any, llm_request: Any) -> None:
+        await self._wrapped.process_llm_request(
+            tool_context=tool_context, llm_request=llm_request
+        )
+
+    async def close(self) -> None:
+        await self._wrapped.close()
+
+
 class _NodeBuilderMixin:
     """Builds individual ADK LLM, Managed, and Remote A2A nodes and their tools/skills."""
 
@@ -129,6 +169,26 @@ class _NodeBuilderMixin:
                 merged.pop("temperature", None)
             if merged.get("top_p") is not None and merged.get("top_p") != 1:
                 merged.pop("top_p", None)
+        if prov_norm in ("anthropic_native", "claude"):
+            from google.adk.models.anthropic_llm import AnthropicGenerateContentConfig
+
+            if (
+                "effort" in merged
+                or "store" in merged
+                or isinstance(base_config, AnthropicGenerateContentConfig)
+            ):
+                return AnthropicGenerateContentConfig.model_validate(merged)
+        elif prov_norm in _OPENAI_REASONING_PROVIDERS:
+            from google.adk.integrations.openai._openai_common import (
+                OpenAIGenerateContentConfig,
+            )
+
+            if (
+                "effort" in merged
+                or "store" in merged
+                or isinstance(base_config, OpenAIGenerateContentConfig)
+            ):
+                return OpenAIGenerateContentConfig.model_validate(merged)
         return types.GenerateContentConfig.model_validate(merged)
 
     @staticmethod
@@ -165,6 +225,8 @@ class _NodeBuilderMixin:
 
                 cloned.check_require_confirmation = _require_confirm
                 updated.append(cloned)
+            elif isinstance(tool, BaseToolset) and not isinstance(tool, AGUIToolset):
+                updated.append(_ConfirmingToolsetProxy(tool, frozenset(targets)))
             elif callable(tool) and not isinstance(tool, FunctionTool):
                 fn_name = getattr(tool, "__name__", "")
                 if fn_name in targets:
@@ -176,6 +238,7 @@ class _NodeBuilderMixin:
         return updated
 
     def _build_instruction(self, default_instruction: str, cfg: dict[str, Any]) -> Any:
+        mcp_provider: Optional[McpInstructionProvider] = None
         mcp_inst = cfg.get("mcp_instruction")
         if isinstance(mcp_inst, dict) and mcp_inst.get("prompt_name"):
             conn_params = build_mcp_connection_params(
@@ -186,11 +249,13 @@ class _NodeBuilderMixin:
                     or not self._settings.is_production
                 ),
             )
-            return McpInstructionProvider(
+            mcp_provider = McpInstructionProvider(
                 connection_params=conn_params,
                 prompt_name=str(mcp_inst["prompt_name"]),
                 arguments=mcp_inst.get("arguments"),
             )
+        a2ui_section_provider: Optional[Any] = None
+        a2ui_static_section: Optional[str] = None
         a2ui_cfg = cfg.get("a2ui")
         if isinstance(a2ui_cfg, dict) and a2ui_cfg.get("enabled"):
             mode = str(a2ui_cfg.get("mode") or "tool").strip().lower()
@@ -206,37 +271,63 @@ class _NodeBuilderMixin:
                     role_desc = a2ui_cfg.get("role_description")
                     wf_desc = a2ui_cfg.get("workflow_description")
                     if mode == "hybrid":
-                        a2ui_section = schema_mgr.generate_tool_mode_instruction(
+                        a2ui_static_section = schema_mgr.generate_tool_mode_instruction(
                             role_description=role_desc,
                             workflow_description=wf_desc,
                         )
-                        if default_instruction and default_instruction.strip():
-                            return f"{default_instruction.strip()}\n\n{a2ui_section}"
-                        return a2ui_section
+                    else:
+                        include_examples = bool(a2ui_cfg.get("include_examples", True))
+                        allowed_comps = a2ui_cfg.get("allowed_components")
+                        ui_desc = a2ui_cfg.get("ui_description")
 
-                    include_examples = bool(a2ui_cfg.get("include_examples", True))
-                    allowed_comps = a2ui_cfg.get("allowed_components")
-                    ui_desc = a2ui_cfg.get("ui_description")
+                        def _a2ui_section_fn(ctx: Any) -> str:
+                            state = getattr(ctx, "state", None)
+                            caps = None
+                            if state is not None and hasattr(state, "get"):
+                                caps = state.get("system:a2ui_client_capabilities")
+                            return schema_mgr.generate_system_prompt(
+                                role_description=role_desc,
+                                workflow_description=wf_desc,
+                                ui_description=ui_desc,
+                                include_schema=True,
+                                include_examples=include_examples,
+                                allowed_components=allowed_comps,
+                                client_ui_capabilities=caps if isinstance(caps, dict) else None,
+                            )
 
-                    def _a2ui_instruction_provider(ctx: Any) -> str:
-                        state = getattr(ctx, "state", None)
-                        caps = None
-                        if state is not None and hasattr(state, "get"):
-                            caps = state.get("system:a2ui_client_capabilities")
-                        a2ui_section = schema_mgr.generate_system_prompt(
-                            role_description=role_desc,
-                            workflow_description=wf_desc,
-                            ui_description=ui_desc,
-                            include_schema=True,
-                            include_examples=include_examples,
-                            allowed_components=allowed_comps,
-                            client_ui_capabilities=caps if isinstance(caps, dict) else None,
-                        )
-                        if default_instruction and default_instruction.strip():
-                            return f"{default_instruction.strip()}\n\n{a2ui_section}"
-                        return a2ui_section
+                        a2ui_section_provider = _a2ui_section_fn
 
-                    return _a2ui_instruction_provider
+        if mcp_provider is not None:
+            if a2ui_static_section is None and a2ui_section_provider is None:
+                return mcp_provider
+
+            async def _mcp_plus_a2ui_instruction(ctx: Any) -> str:
+                base_text = str(await mcp_provider(ctx) or "").strip()
+                extra = (
+                    a2ui_static_section
+                    if a2ui_static_section is not None
+                    else a2ui_section_provider(ctx)
+                )
+                if base_text and extra:
+                    return f"{base_text}\n\n{extra}"
+                return extra or base_text
+
+            _mcp_plus_a2ui_instruction._mcp_instruction_provider = mcp_provider  # type: ignore[attr-defined]
+            return _mcp_plus_a2ui_instruction
+
+        if a2ui_static_section is not None:
+            if default_instruction and default_instruction.strip():
+                return f"{default_instruction.strip()}\n\n{a2ui_static_section}"
+            return a2ui_static_section
+
+        if a2ui_section_provider is not None:
+            def _a2ui_instruction_provider(ctx: Any) -> str:
+                a2ui_section = a2ui_section_provider(ctx)
+                if default_instruction and default_instruction.strip():
+                    return f"{default_instruction.strip()}\n\n{a2ui_section}"
+                return a2ui_section
+
+            return _a2ui_instruction_provider
         return default_instruction
 
 
@@ -438,6 +529,17 @@ class _NodeBuilderMixin:
         elif isinstance(raw_card, dict):
             if isinstance(raw_card.get("url"), str):
                 validate_remote_url(raw_card["url"], allow_private=allow_private)
+            for iface_key in (
+                "additionalInterfaces",
+                "additional_interfaces",
+                "supportedInterfaces",
+                "supported_interfaces",
+            ):
+                ifaces = raw_card.get(iface_key)
+                if isinstance(ifaces, list):
+                    for iface in ifaces:
+                        if isinstance(iface, dict) and isinstance(iface.get("url"), str):
+                            validate_remote_url(iface["url"], allow_private=allow_private)
             from a2a.types import AgentCard
 
             if hasattr(AgentCard, "model_validate"):
@@ -466,6 +568,8 @@ class _NodeBuilderMixin:
             a2a_kwargs["full_history_when_stateless"] = True
         if spec_obj.use_legacy is False:
             a2a_kwargs["use_legacy"] = False
+        for auth_url in extract_auth_scheme_urls(spec_obj.auth_scheme):
+            validate_remote_url(auth_url, allow_private=allow_private)
         auth_scheme, auth_credential = _parse_auth_scheme_and_credential(
             spec_obj.model_dump()
         )
@@ -698,6 +802,10 @@ class _NodeBuilderMixin:
         *,
         app_id: Optional[uuid.UUID] = None,
         node_provider: Optional[str],
+        node_model_name: Optional[str] = None,
+        node_api_key: Optional[str] = None,
+        node_api_base: Optional[str] = None,
+        provider_credentials: Optional[Any] = None,
         allow_agui_toolset: bool,
         include_agui_toolset: bool,
         pooled_mcp: bool,
@@ -717,6 +825,11 @@ class _NodeBuilderMixin:
             enabled_tool_names,
             model_provider=node_provider,
             settings=self._settings,
+            api_key=node_api_key,
+            api_base=node_api_base,
+            provider_credentials=provider_credentials,
+            default_model_name=node_model_name,
+            skip_model_consult=bool(node_cfg.get("model_consult")),
         )
         tools.extend(
             resolve_configured_tools(
@@ -724,6 +837,10 @@ class _NodeBuilderMixin:
                 settings=self._settings,
                 model_provider=node_provider,
                 app_id=app_id,
+                api_key=node_api_key,
+                api_base=node_api_base,
+                provider_credentials=provider_credentials,
+                model_name=node_model_name,
             )
         )
         if node_extra_tools:

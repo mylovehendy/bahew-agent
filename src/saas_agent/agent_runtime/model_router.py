@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 import contextlib
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 import contextvars
+import copy
 import functools
 from functools import cached_property, lru_cache
 import io
@@ -54,7 +55,7 @@ from google.adk.live import (
     UserSpeechStarted,
     UserTurnFinished,
 )
-from google.adk.models.base_llm import BaseLlm
+from google.adk.models.base_llm import BaseLlm, LlmCapabilities
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.llm_request import LlmRequest, _is_transient_user_content
 from google.adk.models.llm_response import LlmResponse
@@ -1745,10 +1746,34 @@ def _get_saas_openai_llm_cls():
                     acc = tool_calls_accumulated[index]
                     args: dict[str, Any] = {}
                     if acc["arguments"]:
+                        malformed_reason: Optional[str] = None
                         try:
-                            args = json.loads(acc["arguments"])
-                        except json.JSONDecodeError:
-                            pass
+                            parsed_args = json.loads(acc["arguments"])
+                            if isinstance(parsed_args, dict):
+                                args = parsed_args
+                            else:
+                                malformed_reason = (
+                                    f"Tool arguments decoded to {type(parsed_args).__name__}, expected object"
+                                )
+                        except json.JSONDecodeError as exc:
+                            malformed_reason = str(exc)
+                        if malformed_reason is not None:
+                            logger.warning(
+                                "Malformed JSON arguments for tool '%s': %s (raw=%r)",
+                                acc["name"],
+                                malformed_reason,
+                                str(acc["arguments"])[:200],
+                            )
+                            yield LlmResponse(
+                                error_code="MALFORMED_FUNCTION_CALL",
+                                error_message=(
+                                    f"Malformed JSON arguments for tool '{acc['name']}'."
+                                ),
+                                finish_reason=types.FinishReason.MALFORMED_FUNCTION_CALL,
+                                partial=False,
+                                usage_metadata=_usage_metadata(usage),
+                            )
+                            return
                     parts.append(
                         types.Part(
                             function_call=types.FunctionCall(
@@ -2674,8 +2699,8 @@ def _pcm_chunk_duration_ms(pcm_bytes: bytes, *, sample_rate: int = 16000) -> flo
     return (len(pcm_bytes) / 2.0 / float(sample_rate)) * 1000.0
 
 
-class _MeteredCascadeReasoningLlm(BaseLlm):
-    """Lightweight proxy capturing `usage_metadata` from `CascadeLive` reasoning turns."""
+class _MeteredAuxiliaryLlm(BaseLlm):
+    """Proxy recording `usage_metadata` from auxiliary LLM calls (e.g. ModelConsultTool) into run totals."""
 
     _inner: BaseLlm = PrivateAttr()
 
@@ -2683,10 +2708,22 @@ class _MeteredCascadeReasoningLlm(BaseLlm):
         super().__init__(model=inner.model)
         self._inner = inner
 
+    @property
+    def capabilities(self) -> LlmCapabilities:
+        return self._inner.capabilities
+
+    def _supports_dynamic_instruction_routing(self) -> bool:
+        return bool(
+            getattr(self._inner, "_supports_dynamic_instruction_routing", lambda: False)()
+        )
+
     async def generate_content_async(
         self, llm_request: LlmRequest, stream: bool = False
     ) -> AsyncGenerator[LlmResponse, None]:
-        from saas_agent.agent_runtime.plugins import get_current_cascade_usage_totals
+        from saas_agent.agent_runtime.plugins import (
+            get_current_cascade_usage_totals,
+            get_current_compaction_observer,
+        )
 
         last_usage: Any = None
         try:
@@ -2699,6 +2736,64 @@ class _MeteredCascadeReasoningLlm(BaseLlm):
                 yield resp
         finally:
             if last_usage is not None:
+                observer = get_current_compaction_observer()
+                totals = (
+                    observer.usage_totals
+                    if observer is not None and observer.usage_totals is not None
+                    else get_current_cascade_usage_totals()
+                )
+                if totals is not None:
+                    totals.accumulate_usage(last_usage)
+
+    def connect(self, llm_request: LlmRequest):  # type: ignore[override]
+        return self._inner.connect(llm_request)
+
+
+class _MeteredCascadeReasoningLlm(BaseLlm):
+    """Lightweight proxy capturing `usage_metadata` from `CascadeLive` reasoning turns."""
+
+    _inner: BaseLlm = PrivateAttr()
+
+    def __init__(self, *, inner: BaseLlm) -> None:
+        super().__init__(model=inner.model)
+        self._inner = inner
+
+    @property
+    def capabilities(self) -> LlmCapabilities:
+        return self._inner.capabilities
+
+    def _supports_dynamic_instruction_routing(self) -> bool:
+        return bool(
+            getattr(self._inner, "_supports_dynamic_instruction_routing", lambda: False)()
+        )
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        from saas_agent.agent_runtime.plugins import get_current_cascade_usage_totals
+
+        last_usage: Any = None
+        forwarded_to_event_with_usage = False
+        try:
+            async for resp in self._inner.generate_content_async(
+                llm_request, stream=stream
+            ):
+                usage = getattr(resp, "usage_metadata", None)
+                if usage is not None:
+                    last_usage = usage
+                    is_emitted_error = bool(getattr(resp, "error_code", None))
+                    has_non_partial_fc = (
+                        not getattr(resp, "partial", False)
+                        and any(
+                            getattr(p, "function_call", None)
+                            for p in (getattr(getattr(resp, "content", None), "parts", None) or ())
+                        )
+                    )
+                    if is_emitted_error or has_non_partial_fc:
+                        forwarded_to_event_with_usage = True
+                yield resp
+        finally:
+            if last_usage is not None and not forwarded_to_event_with_usage:
                 totals = get_current_cascade_usage_totals()
                 if totals is not None:
                     totals.accumulate_usage(last_usage)
@@ -3513,11 +3608,22 @@ def _extract_response_id_from_llm_response(llm_response: LlmResponse) -> Optiona
 def _snapshot_llm_request(llm_request: LlmRequest) -> dict[str, Any]:
     contents = getattr(llm_request, "contents", None)
     cfg = getattr(llm_request, "config", None)
+    live_cfg = getattr(llm_request, "live_connect_config", None)
     tools_dict = getattr(llm_request, "tools_dict", None)
     return {
         "model": llm_request.model,
-        "contents": list(contents) if contents is not None else None,
+        "contents": (
+            [
+                c.model_copy(deep=True) if hasattr(c, "model_copy") else copy.deepcopy(c)
+                for c in contents
+            ]
+            if contents is not None
+            else None
+        ),
         "config": cfg.model_copy(deep=True) if hasattr(cfg, "model_copy") else cfg,
+        "live_connect_config": (
+            live_cfg.model_copy(deep=True) if hasattr(live_cfg, "model_copy") else live_cfg
+        ),
         "tools_dict": dict(tools_dict) if isinstance(tools_dict, Mapping) else tools_dict,
     }
 
@@ -3525,12 +3631,21 @@ def _snapshot_llm_request(llm_request: LlmRequest) -> dict[str, Any]:
 def _restore_llm_request(llm_request: LlmRequest, snapshot: dict[str, Any]) -> None:
     llm_request.model = snapshot["model"]
     if snapshot["contents"] is not None:
-        llm_request.contents = list(snapshot["contents"])
+        llm_request.contents = [
+            c.model_copy(deep=True) if hasattr(c, "model_copy") else copy.deepcopy(c)
+            for c in snapshot["contents"]
+        ]
     if snapshot["config"] is not None:
         llm_request.config = (
             snapshot["config"].model_copy(deep=True)
             if hasattr(snapshot["config"], "model_copy")
             else snapshot["config"]
+        )
+    if snapshot["live_connect_config"] is not None:
+        llm_request.live_connect_config = (
+            snapshot["live_connect_config"].model_copy(deep=True)
+            if hasattr(snapshot["live_connect_config"], "model_copy")
+            else snapshot["live_connect_config"]
         )
     if snapshot["tools_dict"] is not None:
         llm_request.tools_dict = dict(snapshot["tools_dict"])
@@ -3672,6 +3787,16 @@ class ResilientGatewayLlm(BaseLlm):
                 self._remember_live_owner(llm_request, orig_idx)
                 yield conn
                 return
+
+    @property
+    def capabilities(self) -> LlmCapabilities:
+        if not self._delegates:
+            return super().capabilities
+        return LlmCapabilities(
+            output_schema_and_tools=all(
+                d.capabilities.output_schema_and_tools for d in self._delegates
+            )
+        )
 
     def _supports_dynamic_instruction_routing(self) -> bool:
         return all(
@@ -3859,7 +3984,10 @@ def resolve_adk_model(
                         ),
                     )
                 else:
-                    resolved_model = FallbackModel(models=chain)
+                    resolved_model = FallbackModel(
+                        models=chain,
+                        retriable_status_codes=FallbackModel.DEFAULT_STATUS_CODES | {408},
+                    )
 
     if live_config is not None:
         from saas_agent.agent_runtime.agent_spec import LiveConfigSpec

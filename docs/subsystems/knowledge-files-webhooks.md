@@ -27,7 +27,7 @@
   - **上传大小与入库方式**：`/v1/files` 上传上限由 `SAAS_AGENT_MAX_UPLOAD_BYTES`（默认 `10485760`，即 10 MiB）控制；超长文档推荐先通过 `POST /v1/files` 上传再传 `source_file_id` 入库（避免直传 `IngestDocumentRequest.content` 受 `1,000,000` 字符校验上限约束）。
   - **异步索引**：对大文档调用 `POST /v1/knowledge-bases/{id}/documents`（及更新/`/reindex`）时建议设 `async_ingest=true`，接口立即返回 `202 Accepted` 并在后台分批（32 chunks/批）计算向量，随后通过 `GET /v1/knowledge-bases/{kb_id}/documents/{doc_id}` 轮询 `status` 至 `ready`。
   - **切块与向量扩展**：创建/更新知识库时可适当调大 `chunk_size`（支持 `100~8000`，超长文档建议 `1200~1500`）和 `chunk_overlap`（默认 `120`，上限 `min(2000, chunk_size // 2)`）以减少碎片与切片数；生产环境建议使用带 `pgvector` 扩展的 PostgreSQL（如 `docker-compose.yml` 中的 `pgvector/pgvector:pg17`）以对超过 2,000 条切片做全量 `<=>` 向量召回；若从 64 维 `local` 哈希切换为外部 Embedding 模型（如 4096 维），历史文档需调用 `/reindex` 重建向量索引。
-- **长期记忆触发与轮换**：`completed` / `cancelled` / `paused` Run（含根 Agent 或任意子节点/动态委派启用了记忆）及 `POST /v1/conversations/{id}/rotate-session` 会话轮换前均触发 `_maybe_enqueue_memory_ingestion`。
+- **长期记忆触发、分词与回溯清理**：`completed` / `cancelled` / `paused` Run（含根 Agent 或任意子节点/动态委派启用了记忆）及 `POST /v1/conversations/{id}/rotate-session` 会话轮换前均触发 `_maybe_enqueue_memory_ingestion`（记录 `source_invocation_ids` 溯源元数据）；`compute_content_hash` / `tokenize_hybrid_terms` / `compute_semantic_embedding` 统一执行 Unicode NFC 规范化并兼容中/日/韩及多语言词元；会话 `/rewind` 成功后自动调用 `purge_rewound_session_memories` 清理被回溯轮次生成的记忆。
 - **Webhook 投递**：`WebhookDeliveryModel` 状态机为 `pending` →（最多 `max_attempts` 次 HTTP 投递，`2xx` 记 `delivered` 并记录 `delivered_at`；超限记 `failed` 与 `last_status_code`/`last_error`）。
 
 ## 4. 失败与兼容行为

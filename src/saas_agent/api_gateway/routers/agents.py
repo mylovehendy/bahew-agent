@@ -113,6 +113,7 @@ class CreateAgentRequest(BaseModel):
                 enabled_tools=self.enabled_tools,
                 mcp_servers=self.mcp_servers,
                 skills=self.skills,
+                plugins=self.plugins,
                 slug=self.slug,
                 template_type=self.template_type,
                 model_provider=self.model_provider,
@@ -144,6 +145,7 @@ class UpdateAgentRequest(BaseModel):
             or self.enabled_tools is not None
             or self.mcp_servers is not None
             or self.skills is not None
+            or self.plugins is not None
         ):
             try:
                 validate_agent_config_payload(
@@ -151,6 +153,7 @@ class UpdateAgentRequest(BaseModel):
                     enabled_tools=self.enabled_tools,
                     mcp_servers=self.mcp_servers or [],
                     skills=self.skills or [],
+                    plugins=self.plugins,
                     model_provider=self.model_provider,
                     model_name=self.model_name,
                 )
@@ -765,6 +768,7 @@ class EvaluateAgentRequest(BaseModel):
     parallelism: int = Field(default=4, ge=1, le=16)
     live_model_config: Optional[dict[str, Any]] = None
     user_simulator_config: Optional[dict[str, Any]] = None
+    multi_run_config: Optional[dict[str, Any]] = None
 
 
 @router.post("/{agent_id}/evaluate")
@@ -818,6 +822,7 @@ async def evaluate_agent_with_adk_local_eval_service(
         parallelism=payload.parallelism,
         live_model_config=payload.live_model_config,
         user_simulator_config=payload.user_simulator_config,
+        multi_run_config=payload.multi_run_config,
         api_key=api_key,
         api_base=api_base,
         provider_credentials=tree_creds or None,
@@ -826,17 +831,24 @@ async def evaluate_agent_with_adk_local_eval_service(
 
 
 class OptimizeAgentRequest(BaseModel):
-    optimizer_type: str = Field(default="grid_search")  # grid_search | simple_prompt
+    optimizer_type: str = Field(default="grid_search")  # grid_search | simple_prompt | gepa
     eval_set_id: str = Field(default="opt_eval_set")
     cases: list[EvalCaseInputSpec] = Field(..., min_length=1)
     metrics: Optional[list[EvalMetricInputSpec]] = None
     param_grid: Optional[dict[str, list[Any]]] = None
     optimizer_model: Optional[str] = None
+    optimizer_model_provider: Optional[str] = None
     num_iterations: int = Field(default=3, ge=1, le=20)
     batch_size: int = Field(default=5, ge=1, le=50)
     max_concurrent_candidates: int = Field(default=4, ge=1, le=16)
     scheduler: Optional[Literal["exhaustive", "successive_halving"]] = None
     seed: Optional[int] = None
+    min_quality_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    max_latency_sec: Optional[float] = Field(default=None, ge=0.0)
+    max_total_tokens: Optional[int] = Field(default=None, ge=0)
+    quality_metric: Optional[str | dict[str, float]] = None
+    max_metric_calls: int = Field(default=50, ge=1, le=500)
+    reflection_minibatch_size: int = Field(default=3, ge=1, le=20)
 
 
 @router.post("/{agent_id}/optimize")
@@ -846,7 +858,7 @@ async def optimize_agent_endpoint(
     request: Request,
     principal: PrincipalContext = Depends(require_scopes("agents:write")),
 ) -> dict[str, Any]:
-    """Run ADK's `GridSearchAgentOptimizer` or `SimplePromptOptimizer` against an Agent."""
+    """Run ADK's `GridSearchAgentOptimizer`, `SimplePromptOptimizer`, or `GEPARootAgentOptimizer` against an Agent."""
     db_manager = request.app.state.db_manager
     runner_adapter = request.app.state.runner_adapter
     coordinator = getattr(request.app.state, "coordinator", None)
@@ -887,11 +899,18 @@ async def optimize_agent_endpoint(
         ),
         param_grid=payload.param_grid,
         optimizer_model=payload.optimizer_model,
+        optimizer_model_provider=payload.optimizer_model_provider,
         num_iterations=payload.num_iterations,
         batch_size=payload.batch_size,
         max_concurrent_candidates=payload.max_concurrent_candidates,
         scheduler=payload.scheduler,
         seed=payload.seed,
+        min_quality_score=payload.min_quality_score,
+        max_latency_sec=payload.max_latency_sec,
+        max_total_tokens=payload.max_total_tokens,
+        quality_metric=payload.quality_metric,
+        max_metric_calls=payload.max_metric_calls,
+        reflection_minibatch_size=payload.reflection_minibatch_size,
         api_key=api_key,
         api_base=api_base,
         provider_credentials=tree_creds or None,

@@ -59,7 +59,7 @@
   - 创建或重建沙箱前调用 `check_sandbox_plan_and_wallet`：校验 `features.sandbox`（仅显式 `False` 时返回 `403 PLAN_FEATURE_DISABLED`）、`sandbox_minutes_monthly`（`> 0` 时按月累计分钟数拦截）；走平台内置 E2B 且 `sandbox_e2b_cost_micros_per_minute > 0` 时预检钱包余额（复用 `DEVELOPER_WALLET_EXHAUSTED` / `APP_WALLET_EXHAUSTED` / `APP_BUDGET_EXCEEDED`），走 BYOK 时免扣余额。
   - 关闭（`close_sandbox`）、复用过期替换与后台回收（`reap_expired_sandboxes`）均幂等调用 `settle_sandbox_usage` 记录 `metered_seconds`、`cost_usd_micros`、`billed_at` 并按需原子扣减平台钱包。
 - **失败行为**：
-  - **策略拦截（命令/路径/文件超限）**立即抛出 `PermissionDeniedError` 并写入 `audit_logs`（`sandbox.policy_denied`）及 `adk_sandbox_execution(status="policy_denied")`。无人值守定时任务（`SandboxRuntimeBinding.headless=True`）执行时强制升级 `block_ask_verdicts=True` 并按 `allowed_secret_keys` 白名单限制可注入的 `secret_env_credentials`，防止无人值守场景交互挂起或密钥越权。
+  - **策略拦截（命令/路径/文件超限）**抛出继承自 `(PermissionDeniedError, ValueError)` 的 `SandboxPolicyViolationError`（HTTP 层仍为 `403`，同时兼容 ADK `EditFileTool`/`ReadFileTool`/`WriteFileTool` 捕获 `ValueError` 返回结构化错误），并写入 `audit_logs`（`sandbox.policy_denied`）及 `adk_sandbox_execution(status="policy_denied")`。`GenericBaseEnvironmentAdapter` 正确读取 Daytona `/workspaces` 与 `_sandbox.id`；`OpenSandbox` 重连仅传 `sandbox_id`；`close_sandbox` / `reap_expired_sandboxes` 统一经 `_destroy_remote_sandbox_by_row` 清理远端 E2B / OpenSandbox / Daytona 实例。无人值守定时任务（`SandboxRuntimeBinding.headless=True`）执行时强制升级 `block_ask_verdicts=True` 并按 `allowed_secret_keys` 白名单限制可注入的 `secret_env_credentials`，防止无人值守场景交互挂起或密钥越权。
   - 沙箱数量超配额抛出 `QuotaExceededError`（HTTP 429）。
   - 远程 E2B 沙箱过期或进程重启导致句柄丢失时，先尝试 `AsyncSandbox.connect(external_sandbox_id)` 重连存活沙箱；若已失效则自动重建新沙箱并递增 `recovery_count`，向客户端发出 `adk_sandbox_lifecycle(action="recovered", recovered=True)`。
   - 执行超时返回 `ExecutionResult(exit_code=-1, timed_out=True)` 并发出 `status="timed_out"` 事件。

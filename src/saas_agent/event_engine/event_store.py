@@ -135,6 +135,7 @@ class RunEventBatchPublisher:
         self._flush_interval_seconds = max(0.01, flush_interval_seconds)
         self._pending: list[dict[str, Any]] = []
         self._last_flush_at = time.monotonic()
+        self._last_flush_published_seqs: set[int] = set()
 
     async def publish(
         self,
@@ -150,82 +151,37 @@ class RunEventBatchPublisher:
         seq = self._next_seq
         self._next_seq += 1
 
-        is_terminal_or_transition = (
-            after_append is not None or event_type_str in _TERMINAL_EVENT_TYPES
-        )
-        if is_terminal_or_transition:
-            # Terminal and Run-state transitions MUST commit to PostgreSQL BEFORE
-            # reaching Redis Stream subscribers, so any client polling `/v1/runs/{id}`
-            # or `/events/history` upon seeing `RUN_FINISHED`/`RUN_ERROR` observes
-            # durable state (`completed`/`paused`/`failed`/`cancelled`) immediately.
-            self._pending.append(
-                {
-                    "seq": seq,
-                    "event_type": event_type_str,
-                    "payload": payload_dict,
-                    "is_checkpoint": is_checkpoint,
-                    "redis_stream_id": None,
-                }
-            )
-            inserted = await self.flush(
-                after_append=after_append,
-                callback_seq=seq,
-                allow_on_cancelled=allow_on_cancelled,
-            )
-            stream_id = await self._engine._push_to_redis_stream(
-                run_id=self._run_id,
-                seq=seq,
-                event_type=event_type_str,
-                payload_json=payload_json,
-                is_checkpoint=is_checkpoint,
-            )
-            if stream_id is not None and inserted:
-                term_row = next((r for r in inserted if r.seq == seq), None)
-                if term_row is not None:
-                    with suppress(Exception):
-                        async with self._engine._db.session(app_id=self._app_id) as db_session:
-                            await RunRepository(db_session).mark_outbox_event_published(
-                                event_id=term_row.id,
-                                redis_stream_id=stream_id,
-                            )
-            return SequencedAGUIEvent(
-                seq=seq,
-                event_type=event_type_str,
-                payload_json=payload_json,
-                payload_dict=payload_dict,
-                is_checkpoint=is_checkpoint,
-                outbox_published=stream_id is not None,
-            )
-
-        stream_id = await self._engine._push_to_redis_stream(
-            run_id=self._run_id,
-            seq=seq,
-            event_type=event_type_str,
-            payload_json=payload_json,
-            is_checkpoint=is_checkpoint,
-        )
-
+        # PostgreSQL Outbox is the single source of truth: buffer first and push
+        # to Redis Streams strictly AFTER PostgreSQL commits in `flush()`.
         self._pending.append(
             {
                 "seq": seq,
                 "event_type": event_type_str,
                 "payload": payload_dict,
                 "is_checkpoint": is_checkpoint,
-                "redis_stream_id": stream_id,
+                "redis_stream_id": None,
+                "_payload_json": payload_json,
             }
         )
 
+        is_terminal_or_transition = (
+            after_append is not None or event_type_str in _TERMINAL_EVENT_TYPES
+        )
         should_flush = (
-            flush_now
+            is_terminal_or_transition
+            or flush_now
             or event_type_str in _FLUSH_BOUNDARY_EVENT_TYPES
             or len(self._pending) >= self._max_batch_size
             or (time.monotonic() - self._last_flush_at) >= self._flush_interval_seconds
         )
+        outbox_published = False
         if should_flush:
             await self.flush(
+                after_append=after_append,
                 callback_seq=seq,
                 allow_on_cancelled=allow_on_cancelled,
             )
+            outbox_published = seq in self._last_flush_published_seqs
 
         return SequencedAGUIEvent(
             seq=seq,
@@ -233,7 +189,7 @@ class RunEventBatchPublisher:
             payload_json=payload_json,
             payload_dict=payload_dict,
             is_checkpoint=is_checkpoint,
-            outbox_published=stream_id is not None,
+            outbox_published=outbox_published,
         )
 
     async def flush(
@@ -243,19 +199,24 @@ class RunEventBatchPublisher:
         callback_seq: Optional[int] = None,
         allow_on_cancelled: bool = False,
     ) -> list[RunEventModel]:
+        self._last_flush_published_seqs = set()
         if not self._pending and after_append is None:
             return []
         batch = list(self._pending)
+        db_items = [
+            {k: v for k, v in item.items() if k != "_payload_json"}
+            for item in batch
+        ]
         last_batch_seq = batch[-1]["seq"] if batch else (self._next_seq - 1)
         inserted: list[RunEventModel] = []
         async with self._engine._db.session(app_id=self._app_id) as db_session:
             repo = RunRepository(db_session)
-            if batch:
+            if db_items:
                 inserted = await repo.append_outbox_batch(
                     app_id=self._app_id,
                     conversation_id=self._conversation_id,
                     run_id=self._run_id,
-                    items=batch,
+                    items=db_items,
                     allow_on_cancelled=allow_on_cancelled,
                 )
             if after_append is not None:
@@ -265,6 +226,32 @@ class RunEventBatchPublisher:
                 )
         self._pending.clear()
         self._last_flush_at = time.monotonic()
+
+        row_by_seq = {row.seq: row for row in inserted}
+        published_pairs: list[tuple[uuid.UUID, str]] = []
+        for item in batch:
+            seq_val = int(item["seq"])
+            stream_id = await self._engine._push_to_redis_stream(
+                run_id=self._run_id,
+                seq=seq_val,
+                event_type=str(item["event_type"]),
+                payload_json=str(item["_payload_json"]),
+                is_checkpoint=bool(item["is_checkpoint"]),
+            )
+            if stream_id is not None:
+                self._last_flush_published_seqs.add(seq_val)
+                row = row_by_seq.get(seq_val)
+                if row is not None:
+                    published_pairs.append((row.id, stream_id))
+        if published_pairs:
+            with suppress(Exception):
+                async with self._engine._db.session(app_id=self._app_id) as db_session:
+                    repo = RunRepository(db_session)
+                    for row_id, stream_id in published_pairs:
+                        await repo.mark_outbox_event_published(
+                            event_id=row_id,
+                            redis_stream_id=stream_id,
+                        )
         return inserted
 
 

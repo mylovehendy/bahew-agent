@@ -16,7 +16,10 @@ from saas_agent.agent_runtime.callbacks import (
     CALLBACK_REGISTRY,
     _BUILTIN_CALLBACK_FACTORIES,
 )
-from saas_agent.agent_runtime.plugins import PLUGIN_FACTORY_REGISTRY
+from saas_agent.agent_runtime.plugins import (
+    PLUGIN_FACTORY_REGISTRY,
+    UNSAFE_HOST_PLUGIN_TYPES,
+)
 from saas_agent.agent_runtime.presets import list_agent_presets
 
 REMOVED_ADK1_TEMPLATES: dict[str, str] = {
@@ -357,6 +360,11 @@ _WORKFLOW_NODE_KINDS: tuple[dict[str, Any], ...] = (
         "required_fields": ["name", "rules"],
     },
     {
+        "kind": "classifier",
+        "description": "ADK `ClassifierNode` using `LlmClassifier` structured output (`Choice`/`Binary`/`Score`) to route workflow edges deterministically.",
+        "required_fields": ["name"],
+    },
+    {
         "kind": "transform",
         "description": "Safe declarative data transform node (template formatting, key picking, or static state merge).",
         "required_fields": ["name"],
@@ -489,6 +497,8 @@ def _build_plugins_catalog() -> list[dict[str, Any]]:
         canonical: Optional[str] = next((k for k in keys_sorted if k in _PLUGIN_META), None)
         if canonical is None:
             canonical = next((k for k in keys_sorted if "_" in k), keys_sorted[0])
+        if canonical in UNSAFE_HOST_PLUGIN_TYPES:
+            continue
         aliases = [k for k in keys_sorted if k != canonical]
         category, description = _PLUGIN_META.get(
             canonical, ("general", f"ADK plugin '{canonical}'.")

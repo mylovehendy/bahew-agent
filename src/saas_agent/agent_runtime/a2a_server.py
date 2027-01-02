@@ -23,6 +23,7 @@ import uuid
 from anyio import CancelScope
 from google.adk import Runner
 from google.adk.agents import BaseAgent
+from google.adk.events._abort_events import is_abort_event
 from google.adk.workflow import Workflow
 from google.genai import types
 from pydantic_core import to_jsonable_python
@@ -46,6 +47,8 @@ from saas_agent.agent_runtime.plugins import (
     bind_compaction_observer,
     bind_otel_app_context,
 )
+from saas_agent.agent_runtime.runner.event_helpers import is_internal_state_key
+from saas_agent.agent_runtime.runner.tree_utils import close_node_external_resources
 from saas_agent.agent_runtime.runner_adapter import ADKRunnerAdapter
 from saas_agent.agent_runtime.session_adapter import (
     AppBoundA2aSessionService,
@@ -62,6 +65,8 @@ from saas_agent.sandbox.manager import SandboxRuntimeBinding, bind_sandbox_runti
 from saas_agent.worker.executor import (
     RunExecutionCoordinator,
     _build_usage_breakdown,
+    _deduct_wallet_usage_credits,
+    _is_resolved_tree_fully_byok,
     compute_cost_usd_micros,
     increment_prometheus_token_counters,
     record_usage_records_and_wallet,
@@ -443,25 +448,17 @@ def _extract_a2a_message_parts(
                 except Exception:
                     pass
             elif isinstance(uri, str) and uri:
-                adk_policy = policy.get("_adk_policy")
-                if adk_policy is not None:
-                    from google.adk.a2a.converters import FileUriContext
+                from google.adk.a2a.converters import FileUriContext
 
-                    allowed = bool(
-                        adk_policy.is_allowed(
-                            FileUriContext(uri=uri, mime_type=mime, name=file_name)
-                        )
+                adk_policy = policy.get("_adk_policy")
+                if adk_policy is None:
+                    adk_policy = build_adk_file_uri_policy(policy)
+                allowed = bool(
+                    adk_policy.is_allowed(
+                        FileUriContext(uri=uri, mime_type=mime, name=file_name)
                     )
-                    on_disallowed = adk_policy.on_disallowed.value
-                else:
-                    mode = policy["mode"]
-                    on_disallowed = policy["on_disallowed"]
-                    if mode == "allow_all":
-                        allowed = True
-                    elif mode == "allow_prefixes":
-                        allowed = any(uri.startswith(pref) for pref in policy["allowed_prefixes"])
-                    else:
-                        allowed = False
+                )
+                on_disallowed = adk_policy.on_disallowed.value
 
                 if allowed:
                     adk_parts.append(types.Part.from_uri(file_uri=uri, mime_type=mime))
@@ -643,6 +640,55 @@ def _resolve_task_uuid(raw_id: Any) -> uuid.UUID:
     return uuid.uuid4()
 
 
+def _sanitize_adk_event_for_a2a(adk_event: Any, agent: AgentModel) -> Any:
+    """Strip internal state deltas and hidden thought parts unless reasoning exposure is enabled."""
+    cfg = agent.config if isinstance(agent.config, Mapping) else {}
+    caps = cfg.get("capabilities") if isinstance(cfg.get("capabilities"), Mapping) else {}
+    reasoning_cfg = caps.get("reasoning") if isinstance(caps.get("reasoning"), Mapping) else {}
+    reasoning_supported = bool(reasoning_cfg.get("supported", False))
+
+    updates: dict[str, Any] = {}
+    content = getattr(adk_event, "content", None)
+    parts = getattr(content, "parts", None)
+    if not reasoning_supported and parts and any(getattr(p, "thought", False) for p in parts):
+        filtered_parts = [p for p in parts if not getattr(p, "thought", False)]
+        if hasattr(content, "model_copy"):
+            updates["content"] = content.model_copy(update={"parts": filtered_parts})
+        else:
+            updates["content"] = types.Content(
+                role=getattr(content, "role", "model"),
+                parts=filtered_parts,
+            )
+
+    actions = getattr(adk_event, "actions", None)
+    state_delta = getattr(actions, "state_delta", None)
+    if isinstance(state_delta, Mapping) and any(is_internal_state_key(str(k)) for k in state_delta):
+        public_delta = {
+            k: v for k, v in state_delta.items() if not is_internal_state_key(str(k))
+        }
+        if hasattr(actions, "model_copy"):
+            updates["actions"] = actions.model_copy(update={"state_delta": public_delta})
+
+    if not updates:
+        return adk_event
+    if hasattr(adk_event, "model_copy"):
+        return adk_event.model_copy(update=updates)
+    return adk_event
+
+
+def _unregister_a2a_cancel_handles(
+    coordinator: Optional[RunExecutionCoordinator],
+    run_uuid: uuid.UUID,
+) -> None:
+    if coordinator is None:
+        return
+    coordinator._cancel_scopes.pop(run_uuid, None)
+    coordinator._abort_signals.pop(run_uuid, None)
+    grace_task = coordinator._cancel_grace_tasks.pop(run_uuid, None)
+    if grace_task is not None and not grace_task.done():
+        grace_task.cancel()
+
+
 async def _prepare_a2a_task_execution(
     *,
     params: dict[str, Any],
@@ -661,6 +707,7 @@ async def _prepare_a2a_task_execution(
     Runner,
     Any,
     TokenUsageTotals,
+    bool,
 ]:
     msg = params.get("message") if isinstance(params.get("message"), dict) else {}
     context_id = msg.get("contextId") or params.get("contextId")
@@ -674,9 +721,10 @@ async def _prepare_a2a_task_execution(
 
     byok_api_key: Optional[str] = None
     byok_api_base: Optional[str] = None
+    used_byok = False
     async with db_manager.session(app_id=app_id) as db_session:
         if coordinator is not None:
-            await coordinator.verify_run_quotas(db_session, app_id=app_id)
+            await coordinator.verify_run_quotas(db_session, app_id=app_id, user_id=user_id)
         conv_repo = ConversationRepository(db_session)
         if conv_uuid is not None:
             try:
@@ -716,6 +764,7 @@ async def _prepare_a2a_task_execution(
                     agent_model=agent,
                 )
             )
+            used_byok = _is_resolved_tree_fully_byok(agent, byok_api_key, tree_creds)
 
         run_repo = RunRepository(db_session)
         await run_repo.create_run(
@@ -810,7 +859,7 @@ async def _prepare_a2a_task_execution(
         session_service=guarded_proxy,
     )
     run_config = runner_adapter._build_adk_run_config(agent)
-    return run_uuid, conv_id, binding, adk_app, runner, run_config, usage_totals
+    return run_uuid, conv_id, binding, adk_app, runner, run_config, usage_totals, used_byok
 
 
 def _enter_a2a_runtime_bindings(
@@ -867,8 +916,9 @@ async def _finalize_a2a_run(
     unanswered_lro: dict[str, dict[str, Any]],
     error_info: Optional[tuple[str, str]],
     cancelled: bool = False,
+    used_byok: bool = False,
 ) -> str:
-    """Persist truthful A2A task status, token usage, and memory ingestion; return A2A state string."""
+    """Persist truthful A2A task status, token usage, wallet deduction, and memory ingestion; return A2A state string."""
     prompt_toks = usage_totals.prompt_tokens
     completion_toks = usage_totals.completion_tokens
     total_toks = usage_totals.total_tokens
@@ -897,6 +947,8 @@ async def _finalize_a2a_run(
         a2a_state = "completed"
         metric_status = RunStatus.COMPLETED.value
 
+    trial_owner_id: Optional[uuid.UUID] = None
+    is_trial_run = False
     async with db_manager.session(app_id=app_id) as db_session:
         repo = RunRepository(db_session)
         if adk_invocation_id:
@@ -943,6 +995,15 @@ async def _finalize_a2a_run(
                 total_tokens=total_toks,
                 total_cost_micros=cost_micros,
             )
+            trial_owner_id, is_trial_run = await _deduct_wallet_usage_credits(
+                db_session,
+                app_id=app_id,
+                run_id=run_id,
+                model_name=agent.model_name,
+                total_tokens=total_toks,
+                cost_micros=cost_micros,
+                used_byok=used_byok,
+            )
 
     RUNS_COUNTER.labels(
         app_id=str(app_id),
@@ -955,6 +1016,11 @@ async def _finalize_a2a_run(
                 app_id=app_id,
                 tokens=total_toks,
             )
+            if is_trial_run and trial_owner_id is not None:
+                await coordinator._rate_limiter.record_trial_tokens_consumed(
+                    owner_user_id=trial_owner_id,
+                    tokens=total_toks,
+                )
         increment_prometheus_token_counters(
             app_id=app_id,
             default_provider=agent.model_provider,
@@ -1014,6 +1080,7 @@ async def execute_a2a_message_send(
         runner,
         run_config,
         usage_totals,
+        used_byok,
     ) = await _prepare_a2a_task_execution(
         params=params,
         agent=agent,
@@ -1034,71 +1101,89 @@ async def execute_a2a_message_send(
     error_info: Optional[tuple[str, str]] = None
     latest_inv_id: Optional[str] = None
     cancelled = False
+    abort_signal = asyncio.Event()
+    cancel_scope = CancelScope()
 
     try:
-        with ExitStack() as runtime_stack:
-            runtime_stack.enter_context(runner_adapter.acquire_blueprint_lease(adk_app.root_agent))
-            _enter_a2a_runtime_bindings(
-                runtime_stack,
-                coordinator=coordinator,
-                runner_adapter=runner_adapter,
-                agent=agent,
-                app_id=app_id,
-                user_id=user_id,
-                conversation_id=conv_id,
-                run_id=run_uuid,
-                binding=binding,
-            )
-            async with bind_otel_app_context(
-                app_id=app_id,
-                user_id=user_id,
-                run_id=run_uuid,
-                conversation_id=conv_id,
-            ), bind_compaction_observer(
-                usage_totals=usage_totals,
-                app_id=app_id,
-            ), aclosing(
-                runner.run_async(
-                    user_id=binding.adk_user_id,
-                    session_id=binding.adk_session_id,
-                    new_message=user_content,
-                    run_config=run_config,
+        if coordinator is not None:
+            coordinator._cancel_scopes[run_uuid] = cancel_scope
+            coordinator._abort_signals[run_uuid] = abort_signal
+        with cancel_scope:
+            with ExitStack() as runtime_stack:
+                runtime_stack.enter_context(runner_adapter.acquire_blueprint_lease(adk_app.root_agent))
+                _enter_a2a_runtime_bindings(
+                    runtime_stack,
+                    coordinator=coordinator,
+                    runner_adapter=runner_adapter,
+                    agent=agent,
+                    app_id=app_id,
+                    user_id=user_id,
+                    conversation_id=conv_id,
+                    run_id=run_uuid,
+                    binding=binding,
                 )
-            ) as adk_events:
-                async for evt in adk_events:
-                    if getattr(evt, "invocation_id", None):
-                        latest_inv_id = str(evt.invocation_id)
-                    if getattr(evt, "error_code", None) or getattr(evt, "error_message", None):
-                        error_info = (
-                            str(getattr(evt, "error_code", None) or "A2A_EXECUTION_ERROR"),
-                            str(getattr(evt, "error_message", None) or "ADK agent returned error"),
-                        )
-                    _update_lro_tracking(evt, unanswered_lro)
-                    if getattr(evt, "partial", False):
-                        continue
-                    txt = _extract_adk_event_text(evt)
-                    if txt:
-                        final_chunks.append(txt)
-                    if getattr(evt, "output", None) is not None:
-                        last_workflow_output = evt.output
-                    parts = _extract_adk_event_media_parts(evt)
-                    if parts:
-                        media_artifacts.append(
-                            {"artifactId": f"art_{uuid.uuid4().hex[:12]}", "parts": parts}
-                        )
-                    a2ui_parts = _extract_adk_event_a2ui_parts(
-                        evt,
-                        agent=agent,
-                        settings=runner_adapter._settings,
+                async with bind_otel_app_context(
+                    app_id=app_id,
+                    user_id=user_id,
+                    run_id=run_uuid,
+                    conversation_id=conv_id,
+                ), bind_compaction_observer(
+                    usage_totals=usage_totals,
+                    app_id=app_id,
+                ), aclosing(
+                    runner.run_async(
+                        user_id=binding.adk_user_id,
+                        session_id=binding.adk_session_id,
+                        new_message=user_content,
+                        run_config=run_config,
+                        abort_signal=abort_signal,
                     )
-                    if a2ui_parts:
-                        media_artifacts.append(
-                            {"artifactId": f"art_a2ui_{uuid.uuid4().hex[:10]}", "parts": a2ui_parts}
+                ) as adk_events:
+                    async for evt in adk_events:
+                        if getattr(evt, "invocation_id", None):
+                            latest_inv_id = str(evt.invocation_id)
+                        if getattr(evt, "error_code", None) or getattr(evt, "error_message", None):
+                            error_info = (
+                                str(getattr(evt, "error_code", None) or "A2A_EXECUTION_ERROR"),
+                                str(getattr(evt, "error_message", None) or "ADK agent returned error"),
+                            )
+                        evt_aborted = bool(is_abort_event(evt))
+                        if evt_aborted:
+                            for fr in evt.get_function_responses() or ():
+                                if getattr(fr, "id", None):
+                                    unanswered_lro.pop(str(fr.id), None)
+                        elif not abort_signal.is_set():
+                            _update_lro_tracking(evt, unanswered_lro)
+                        if getattr(evt, "partial", False):
+                            continue
+                        txt = _extract_adk_event_text(evt)
+                        if txt:
+                            final_chunks.append(txt)
+                        if getattr(evt, "output", None) is not None:
+                            last_workflow_output = evt.output
+                        parts = _extract_adk_event_media_parts(evt)
+                        if parts:
+                            media_artifacts.append(
+                                {"artifactId": f"art_{uuid.uuid4().hex[:12]}", "parts": parts}
+                            )
+                        a2ui_parts = _extract_adk_event_a2ui_parts(
+                            evt,
+                            agent=agent,
+                            settings=runner_adapter._settings,
                         )
+                        if a2ui_parts:
+                            media_artifacts.append(
+                                {"artifactId": f"art_a2ui_{uuid.uuid4().hex[:10]}", "parts": a2ui_parts}
+                            )
+        if cancel_scope.cancelled_caught or abort_signal.is_set():
+            cancelled = True
     except asyncio.CancelledError:
         cancelled = True
         with CancelScope(shield=True):
+            _unregister_a2a_cancel_handles(coordinator, run_uuid)
             await runner_adapter.close_runner(runner, adk_app)
+            if id(adk_app.root_agent) not in getattr(runner_adapter, "_entry_by_node_id", {}):
+                await close_node_external_resources(adk_app.root_agent)
             await _finalize_a2a_run(
                 db_manager=db_manager,
                 coordinator=coordinator,
@@ -1113,14 +1198,18 @@ async def execute_a2a_message_send(
                 unanswered_lro=unanswered_lro,
                 error_info=error_info,
                 cancelled=True,
+                used_byok=used_byok,
             )
         raise
     except Exception as exc:
         error_info = ("A2A_EXECUTION_ERROR", str(exc))
     finally:
+        _unregister_a2a_cancel_handles(coordinator, run_uuid)
         if not cancelled:
             with CancelScope(shield=True):
                 await runner_adapter.close_runner(runner, adk_app)
+                if id(adk_app.root_agent) not in getattr(runner_adapter, "_entry_by_node_id", {}):
+                    await close_node_external_resources(adk_app.root_agent)
 
     a2a_state = await _finalize_a2a_run(
         db_manager=db_manager,
@@ -1136,6 +1225,7 @@ async def execute_a2a_message_send(
         unanswered_lro=unanswered_lro,
         error_info=error_info,
         cancelled=cancelled,
+        used_byok=used_byok,
     )
 
     final_text = "\n".join(final_chunks).strip()
@@ -1212,6 +1302,7 @@ async def stream_a2a_message(
         runner,
         run_config,
         usage_totals,
+        used_byok,
     ) = await _prepare_a2a_task_execution(
         params=params,
         agent=agent,
@@ -1245,6 +1336,8 @@ async def stream_a2a_message(
     agents_artifacts: dict[str, str] = {}
     emitted_a2ui_in_stream = False
     cancelled = False
+    abort_signal = asyncio.Event()
+    cancel_scope = CancelScope()
 
     lease_stack = ExitStack()
     lease_stack.enter_context(runner_adapter.acquire_blueprint_lease(adk_app.root_agent))
@@ -1260,44 +1353,130 @@ async def stream_a2a_message(
         binding=binding,
     )
     try:
-        async with bind_otel_app_context(
-            app_id=app_id,
-            user_id=user_id,
-            run_id=run_uuid,
-            conversation_id=conv_id,
-        ), bind_compaction_observer(
-            usage_totals=usage_totals,
-            app_id=app_id,
-        ), aclosing(
-            runner.run_async(
-                user_id=binding.adk_user_id,
-                session_id=binding.adk_session_id,
-                new_message=user_content,
-                run_config=run_config,
-            )
-        ) as adk_events:
-            async for evt in adk_events:
-                if getattr(evt, "invocation_id", None):
-                    latest_inv_id = str(evt.invocation_id)
-                if getattr(evt, "error_code", None) or getattr(evt, "error_message", None):
-                    error_info = (
-                        str(getattr(evt, "error_code", None) or "A2A_EXECUTION_ERROR"),
-                        str(getattr(evt, "error_message", None) or "ADK agent returned error"),
-                    )
-                _update_lro_tracking(evt, unanswered_lro)
-                if not getattr(evt, "partial", False) and getattr(evt, "output", None) is not None:
-                    last_workflow_output = evt.output
-
-                official_updates = _convert_via_adk_a2a_if_available(
-                    evt,
-                    agents_artifacts,
-                    task_id,
-                    str(conv_id),
+        if coordinator is not None:
+            coordinator._cancel_scopes[run_uuid] = cancel_scope
+            coordinator._abort_signals[run_uuid] = abort_signal
+        with cancel_scope:
+            async with bind_otel_app_context(
+                app_id=app_id,
+                user_id=user_id,
+                run_id=run_uuid,
+                conversation_id=conv_id,
+            ), bind_compaction_observer(
+                usage_totals=usage_totals,
+                app_id=app_id,
+            ), aclosing(
+                runner.run_async(
+                    user_id=binding.adk_user_id,
+                    session_id=binding.adk_session_id,
+                    new_message=user_content,
+                    run_config=run_config,
+                    abort_signal=abort_signal,
                 )
-                if official_updates is not None:
-                    for upd in official_updates:
-                        yield {"jsonrpc": "2.0", "id": rpc_id, "result": upd}
+            ) as adk_events:
+                async for evt in adk_events:
+                    if getattr(evt, "invocation_id", None):
+                        latest_inv_id = str(evt.invocation_id)
+                    if getattr(evt, "error_code", None) or getattr(evt, "error_message", None):
+                        error_info = (
+                            str(getattr(evt, "error_code", None) or "A2A_EXECUTION_ERROR"),
+                            str(getattr(evt, "error_message", None) or "ADK agent returned error"),
+                        )
+                    evt_aborted = bool(is_abort_event(evt))
+                    if evt_aborted:
+                        for fr in evt.get_function_responses() or ():
+                            if getattr(fr, "id", None):
+                                unanswered_lro.pop(str(fr.id), None)
+                    elif not abort_signal.is_set():
+                        _update_lro_tracking(evt, unanswered_lro)
+                    if not getattr(evt, "partial", False) and getattr(evt, "output", None) is not None:
+                        last_workflow_output = evt.output
+
+                    sanitized_evt = _sanitize_adk_event_for_a2a(evt, agent)
+                    sanitized_has_payload = bool(
+                        getattr(getattr(sanitized_evt, "content", None), "parts", None)
+                        or getattr(sanitized_evt, "error_code", None)
+                        or getattr(sanitized_evt, "error_message", None)
+                        or getattr(getattr(sanitized_evt, "actions", None), "state_delta", None)
+                        or getattr(getattr(sanitized_evt, "actions", None), "artifact_delta", None)
+                        or getattr(sanitized_evt, "output", None) is not None
+                    )
+                    if sanitized_evt is not evt and not sanitized_has_payload:
+                        continue
+
+                    official_updates = _convert_via_adk_a2a_if_available(
+                        sanitized_evt,
+                        agents_artifacts,
+                        task_id,
+                        str(conv_id),
+                    )
+                    if official_updates is not None:
+                        for upd in official_updates:
+                            yield {"jsonrpc": "2.0", "id": rpc_id, "result": upd}
+                        if not getattr(evt, "partial", False):
+                            a2ui_parts = _extract_adk_event_a2ui_parts(
+                                evt,
+                                agent=agent,
+                                settings=runner_adapter._settings,
+                            )
+                            if a2ui_parts:
+                                emitted_a2ui_in_stream = True
+                                yield {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": {
+                                        "kind": "artifact-update",
+                                        "taskId": task_id,
+                                        "contextId": str(conv_id),
+                                        "artifact": {
+                                            "artifactId": f"art_a2ui_{uuid.uuid4().hex[:10]}",
+                                            "parts": a2ui_parts,
+                                        },
+                                        "append": False,
+                                    },
+                                }
+                        txt = _extract_adk_event_text(evt)
+                        if txt and not getattr(evt, "partial", False):
+                            collected_final.append(txt)
+                        continue
+
+                    txt = _extract_adk_event_text(evt)
+                    if txt:
+                        if getattr(evt, "partial", False):
+                            yield {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {
+                                    "kind": "artifact-update",
+                                    "taskId": task_id,
+                                    "contextId": str(conv_id),
+                                    "artifact": {
+                                        "artifactId": f"art_{task_id}",
+                                        "parts": [{"kind": "text", "text": txt}],
+                                    },
+                                    "append": True,
+                                },
+                            }
+                        else:
+                            collected_final.append(txt)
+
                     if not getattr(evt, "partial", False):
+                        media_parts = _extract_adk_event_media_parts(evt)
+                        if media_parts:
+                            yield {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {
+                                    "kind": "artifact-update",
+                                    "taskId": task_id,
+                                    "contextId": str(conv_id),
+                                    "artifact": {
+                                        "artifactId": f"art_{uuid.uuid4().hex[:12]}",
+                                        "parts": media_parts,
+                                    },
+                                    "append": False,
+                                },
+                            }
                         a2ui_parts = _extract_adk_event_a2ui_parts(
                             evt,
                             agent=agent,
@@ -1319,74 +1498,16 @@ async def stream_a2a_message(
                                     "append": False,
                                 },
                             }
-                    txt = _extract_adk_event_text(evt)
-                    if txt and not getattr(evt, "partial", False):
-                        collected_final.append(txt)
-                    continue
-
-                txt = _extract_adk_event_text(evt)
-                if txt:
-                    if getattr(evt, "partial", False):
-                        yield {
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": {
-                                "kind": "artifact-update",
-                                "taskId": task_id,
-                                "contextId": str(conv_id),
-                                "artifact": {
-                                    "artifactId": f"art_{task_id}",
-                                    "parts": [{"kind": "text", "text": txt}],
-                                },
-                                "append": True,
-                            },
-                        }
-                    else:
-                        collected_final.append(txt)
-
-                if not getattr(evt, "partial", False):
-                    media_parts = _extract_adk_event_media_parts(evt)
-                    if media_parts:
-                        yield {
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": {
-                                "kind": "artifact-update",
-                                "taskId": task_id,
-                                "contextId": str(conv_id),
-                                "artifact": {
-                                    "artifactId": f"art_{uuid.uuid4().hex[:12]}",
-                                    "parts": media_parts,
-                                },
-                                "append": False,
-                            },
-                        }
-                    a2ui_parts = _extract_adk_event_a2ui_parts(
-                        evt,
-                        agent=agent,
-                        settings=runner_adapter._settings,
-                    )
-                    if a2ui_parts:
-                        emitted_a2ui_in_stream = True
-                        yield {
-                            "jsonrpc": "2.0",
-                            "id": rpc_id,
-                            "result": {
-                                "kind": "artifact-update",
-                                "taskId": task_id,
-                                "contextId": str(conv_id),
-                                "artifact": {
-                                    "artifactId": f"art_a2ui_{uuid.uuid4().hex[:10]}",
-                                    "parts": a2ui_parts,
-                                },
-                                "append": False,
-                            },
-                        }
+        if cancel_scope.cancelled_caught or abort_signal.is_set():
+            cancelled = True
     except asyncio.CancelledError:
         cancelled = True
         with CancelScope(shield=True):
+            _unregister_a2a_cancel_handles(coordinator, run_uuid)
             try:
                 await runner_adapter.close_runner(runner, adk_app)
+                if id(adk_app.root_agent) not in getattr(runner_adapter, "_entry_by_node_id", {}):
+                    await close_node_external_resources(adk_app.root_agent)
             finally:
                 lease_stack.close()
             await _finalize_a2a_run(
@@ -1403,17 +1524,20 @@ async def stream_a2a_message(
                 unanswered_lro=unanswered_lro,
                 error_info=error_info,
                 cancelled=True,
+                used_byok=used_byok,
             )
         raise
     except Exception as exc:
         error_info = ("A2A_EXECUTION_ERROR", str(exc))
     finally:
-        if not cancelled:
-            with CancelScope(shield=True):
-                try:
-                    await runner_adapter.close_runner(runner, adk_app)
-                finally:
-                    lease_stack.close()
+        _unregister_a2a_cancel_handles(coordinator, run_uuid)
+        with CancelScope(shield=True):
+            try:
+                await runner_adapter.close_runner(runner, adk_app)
+                if id(adk_app.root_agent) not in getattr(runner_adapter, "_entry_by_node_id", {}):
+                    await close_node_external_resources(adk_app.root_agent)
+            finally:
+                lease_stack.close()
 
     a2a_state = await _finalize_a2a_run(
         db_manager=db_manager,
@@ -1429,6 +1553,7 @@ async def stream_a2a_message(
         unanswered_lro=unanswered_lro,
         error_info=error_info,
         cancelled=cancelled,
+        used_byok=used_byok,
     )
 
     final_text = "\n".join(collected_final).strip()
